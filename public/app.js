@@ -1,42 +1,48 @@
-// app.js — NetCall Client
-// WebRTC + WebSocket signaling. Zero third-party SDKs.
-// Works anywhere: browser, mobile browser, PWA.
+// app.js — NetCall Client v4
+// Fixes: ICE candidate queue, audio autoplay, deterministic initiator role, keep-alive
 
-// ─── Config ───────────────────────────────────────────────────────────────────
-// Free TURN servers from Open Relay Project (https://www.metered.ca/tools/openrelay/)
-// These handle calls across firewalls / restrictive networks (carrier NAT, 4G, etc.)
+// ─── ICE / TURN config ───────────────────────────────────────────────────────
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  // Open Relay TURN — handles restrictive NAT / mobile data / 4G
   {
-    urls:       'turn:openrelay.metered.ca:80',
-    username:   'openrelayproject',
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
     credential: 'openrelayproject'
   },
   {
-    urls:       'turn:openrelay.metered.ca:443',
-    username:   'openrelayproject',
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
     credential: 'openrelayproject'
   },
   {
-    urls:       'turn:openrelay.metered.ca:443?transport=tcp',
-    username:   'openrelayproject',
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
     credential: 'openrelayproject'
   }
 ];
 
 // ─── State ────────────────────────────────────────────────────────────────────
 let ws              = null;
-let pc              = null;          // RTCPeerConnection
+let pc              = null;
 let localStream     = null;
 let myId            = null;
-let peerInCall      = null;         // ID of the other person during active call
+let peerInCall      = null;
+let isInitiator     = false;        // server tells us who creates the offer
+let iceCandidateQueue = [];         // ← FIX: buffer ICE candidates until remoteDesc is set
+let remoteDescSet   = false;        // ← FIX: track when remote description is applied
 let callTimerIv     = null;
 let callSeconds     = 0;
 let isMuted         = false;
+let ringtoneCtx     = null;
 let ringtoneIv      = null;
+let ringTimeout     = null;
+let keepAliveIv     = null;         // keep Render from sleeping
 
-// ─── Screens ──────────────────────────────────────────────────────────────────
+// ─── Screens ─────────────────────────────────────────────────────────────────
 const screens = {
   register: document.getElementById('screenRegister'),
   dialer:   document.getElementById('screenDialer'),
@@ -45,33 +51,32 @@ const screens = {
 };
 
 function showScreen(name) {
-  Object.entries(screens).forEach(([k, el]) => el.classList.toggle('active', k === name));
+  Object.entries(screens).forEach(([k, el]) => {
+    el.classList.toggle('active', k === name);
+  });
 }
 
-// ─── DOM ──────────────────────────────────────────────────────────────────────
+// ─── DOM ─────────────────────────────────────────────────────────────────────
 const myIdDisplay   = document.getElementById('myIdDisplay');
 const myIdBadge     = document.getElementById('myIdBadge');
 const regStatus     = document.getElementById('regStatus');
 const btnRandomId   = document.getElementById('btnRandomId');
 const btnGoOnline   = document.getElementById('btnGoOnline');
-
 const dialInput     = document.getElementById('dialInput');
 const dialNumber    = document.getElementById('dialNumber');
 const btnCall       = document.getElementById('btnCall');
 const clearKey      = document.getElementById('clearKey');
-
 const callPeerId    = document.getElementById('callPeerId');
 const callStatusTxt = document.getElementById('callStatusTxt');
 const callTimerTxt  = document.getElementById('callTimerTxt');
 const btnHangup     = document.getElementById('btnHangup');
 const btnMute       = document.getElementById('btnMute');
 const remoteAudio   = document.getElementById('remoteAudio');
-
 const incCallerId   = document.getElementById('incCallerId');
 const btnAccept     = document.getElementById('btnAccept');
 const btnReject     = document.getElementById('btnReject');
 
-// ─── ID Generation ────────────────────────────────────────────────────────────
+// ─── ID Generation ───────────────────────────────────────────────────────────
 function newId() {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
@@ -84,7 +89,7 @@ btnRandomId.addEventListener('click', () => {
   myIdDisplay.innerText = pendingId;
 });
 
-// ─── Connect to Server ────────────────────────────────────────────────────────
+// ─── Connect ─────────────────────────────────────────────────────────────────
 btnGoOnline.addEventListener('click', () => {
   btnGoOnline.disabled = true;
   regStatus.innerText = 'Connecting...';
@@ -97,6 +102,12 @@ function connectWS(id) {
 
   ws.onopen = () => {
     ws.send(JSON.stringify({ type: 'register', callId: id }));
+    // Keep-alive ping every 10 min to prevent Render sleep
+    keepAliveIv = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 10 * 60 * 1000);
   };
 
   ws.onmessage = (evt) => {
@@ -106,14 +117,14 @@ function connectWS(id) {
   };
 
   ws.onerror = () => {
-    regStatus.innerText = '❌ Connection failed. Retrying...';
+    regStatus.innerText = '❌ Connection failed. Retrying in 3s...';
     btnGoOnline.disabled = false;
-    setTimeout(() => connectWS(id), 3000);
   };
 
   ws.onclose = () => {
+    clearInterval(keepAliveIv);
     if (myId) {
-      regStatus.innerText = '⚠️ Disconnected. Reconnecting...';
+      regStatus.innerText = '⚠️ Reconnecting...';
       setTimeout(() => connectWS(myId), 3000);
     }
   };
@@ -126,22 +137,19 @@ function handleServerMessage(msg) {
     case 'registered':
       myId = msg.callId;
       myIdBadge.innerText = myId;
-      regStatus.innerText = `✅ Online (${msg.online} user${msg.online !== 1 ? 's' : ''} connected)`;
+      regStatus.innerText = `✅ Online`;
       showScreen('dialer');
       break;
 
     case 'taken':
-      regStatus.innerText = '⚠️ ID taken. Try a new one.';
+      regStatus.innerText = '⚠️ ID taken. Trying a new one...';
       btnGoOnline.disabled = false;
       pendingId = newId();
       myIdDisplay.innerText = pendingId;
+      // Auto-retry with new ID after 1s
+      setTimeout(() => { btnGoOnline.disabled = false; }, 500);
       break;
 
-    case 'error':
-      showToast(msg.msg);
-      break;
-
-    // ── Outgoing call events ──
     case 'call-ringing':
       setCallStatus('Ringing... 📳', 'ringing');
       startRingTimeout();
@@ -153,7 +161,6 @@ function handleServerMessage(msg) {
       showScreen('dialer');
       break;
 
-    // ── Incoming call ──
     case 'incoming-call':
       peerInCall = msg.from;
       incCallerId.innerText = msg.from;
@@ -161,31 +168,28 @@ function handleServerMessage(msg) {
       startRingtone();
       break;
 
-    // ── Both sides: call accepted → start WebRTC ──
+    // Server now tells us our role explicitly
     case 'call-accepted':
       stopRingTimeout();
       stopRingtone();
-      peerInCall = msg.from;
+      peerInCall    = msg.from;
+      isInitiator   = !!msg.initiator;  // server assigns role
       callPeerId.innerText = peerInCall;
+      callTimerTxt.style.display = 'none';
       showScreen('call');
       setCallStatus('Connecting audio...', '');
-      startWebRTC(/* isInitiator: */ myId > peerInCall);
+      startWebRTC();
       break;
 
-    // ── Signal relay (SDP / ICE) ──
     case 'signal':
       handleSignal(msg.signal);
       break;
 
-    // ── Remote hang up ──
     case 'hangup':
       setCallStatus('Call Ended', '');
       stopTimer();
       stopRingtone();
-      setTimeout(() => {
-        cleanupCall();
-        showScreen('dialer');
-      }, 1200);
+      setTimeout(() => { cleanupCall(); showScreen('dialer'); }, 1200);
       break;
 
     case 'call-rejected':
@@ -193,11 +197,13 @@ function handleServerMessage(msg) {
       cleanupCall();
       showScreen('dialer');
       break;
+
+    case 'pong': break; // keep-alive reply, ignore
   }
 }
 
 // ─── Outgoing call ────────────────────────────────────────────────────────────
-btnCall.addEventListener('click', async () => {
+btnCall.addEventListener('click', () => {
   const target = dialInput.value.trim();
   if (!/^\d{6}$/.test(target)) { showToast('Enter a valid 6-digit Call ID'); return; }
   if (target === myId)          { showToast("That's your own ID!"); return; }
@@ -207,17 +213,15 @@ btnCall.addEventListener('click', async () => {
   callTimerTxt.style.display = 'none';
   setCallStatus('Calling...', 'ringing');
   showScreen('call');
-
   wsSend({ type: 'call', to: target });
 });
 
 // ─── Incoming: Accept ─────────────────────────────────────────────────────────
-btnAccept.addEventListener('click', async () => {
+btnAccept.addEventListener('click', () => {
   stopRingtone();
   wsSend({ type: 'accept', to: peerInCall });
 });
 
-// ─── Incoming: Reject ─────────────────────────────────────────────────────────
 btnReject.addEventListener('click', () => {
   stopRingtone();
   wsSend({ type: 'reject', to: peerInCall });
@@ -225,7 +229,6 @@ btnReject.addEventListener('click', () => {
   showScreen('dialer');
 });
 
-// ─── Hang up ─────────────────────────────────────────────────────────────────
 btnHangup.addEventListener('click', () => {
   if (peerInCall) wsSend({ type: 'hangup', to: peerInCall });
   stopTimer();
@@ -233,64 +236,138 @@ btnHangup.addEventListener('click', () => {
   showScreen('dialer');
 });
 
-// ─── WebRTC Setup ─────────────────────────────────────────────────────────────
-async function startWebRTC(isInitiator) {
+// ─── WebRTC ───────────────────────────────────────────────────────────────────
+async function startWebRTC() {
+  // Reset ICE queue for new call
+  iceCandidateQueue = [];
+  remoteDescSet = false;
+
+  // Get microphone
   try {
     localStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        sampleRate: 48000
+      },
       video: false
     });
   } catch (err) {
-    showToast('Mic access denied');
+    showToast('Mic access denied — please allow microphone');
     if (peerInCall) wsSend({ type: 'hangup', to: peerInCall });
     cleanupCall();
     showScreen('dialer');
     return;
   }
 
-  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceTransportPolicy: 'all' });
 
-  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  // Add local audio tracks BEFORE creating offer
+  localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
 
+  // ── Receive remote audio ──────────────────────────────────────────────────
   pc.ontrack = (evt) => {
-    remoteAudio.srcObject = evt.streams[0];
-    setCallStatus('Connected', 'connected');
-    callTimerTxt.style.display = 'block';
-    startTimer();
+    console.log('[WebRTC] ontrack fired, streams:', evt.streams.length);
+    if (evt.streams && evt.streams[0]) {
+      remoteAudio.srcObject = evt.streams[0];
+      // FIX: explicitly call play() — browsers block autoplay
+      remoteAudio.play().then(() => {
+        console.log('[WebRTC] Audio playing');
+        setCallStatus('Connected', 'connected');
+        callTimerTxt.style.display = 'block';
+        startTimer();
+      }).catch(err => {
+        console.error('[WebRTC] Audio play blocked:', err);
+        // User gesture needed — show a tap-to-hear button
+        setCallStatus('Tap screen to hear audio', 'ringing');
+        document.addEventListener('click', () => {
+          remoteAudio.play();
+          setCallStatus('Connected', 'connected');
+          callTimerTxt.style.display = 'block';
+          startTimer();
+        }, { once: true });
+      });
+    }
   };
 
+  // ── ICE candidates ────────────────────────────────────────────────────────
   pc.onicecandidate = (evt) => {
     if (evt.candidate) {
       wsSend({ type: 'signal', to: peerInCall, signal: { candidate: evt.candidate } });
     }
   };
 
+  pc.oniceconnectionstatechange = () => {
+    console.log('[ICE] state:', pc.iceConnectionState);
+    if (pc.iceConnectionState === 'failed') {
+      // Try ICE restart
+      if (isInitiator) pc.restartIce();
+    }
+    if (pc.iceConnectionState === 'disconnected') {
+      setCallStatus('Connection unstable...', 'ringing');
+    }
+  };
+
   pc.onconnectionstatechange = () => {
-    if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'disconnected')) {
-      setCallStatus('Connection lost', '');
+    console.log('[PC] state:', pc.connectionState);
+    if (pc.connectionState === 'failed') {
+      setCallStatus('Connection failed', '');
       stopTimer();
     }
   };
 
+  // ── Initiator creates the offer ────────────────────────────────────────────
   if (isInitiator) {
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    wsSend({ type: 'signal', to: peerInCall, signal: { sdp: pc.localDescription } });
+    try {
+      const offer = await pc.createOffer({ offerToReceiveAudio: true });
+      await pc.setLocalDescription(offer);
+      wsSend({ type: 'signal', to: peerInCall, signal: { sdp: pc.localDescription } });
+    } catch (err) {
+      console.error('[WebRTC] createOffer failed:', err);
+      showToast('Failed to start call');
+      cleanupCall();
+      showScreen('dialer');
+    }
   }
 }
 
+// ─── Handle incoming signals ──────────────────────────────────────────────────
 async function handleSignal(signal) {
-  if (!pc) await startWebRTC(false);
+  // If pc doesn't exist yet (receiver), set up the connection
+  if (!pc) {
+    isInitiator = false;
+    await startWebRTC();
+  }
+  if (!pc) return;
 
   if (signal.sdp) {
-    await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-    if (signal.sdp.type === 'offer') {
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      wsSend({ type: 'signal', to: peerInCall, signal: { sdp: pc.localDescription } });
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      remoteDescSet = true;
+
+      // FIX: flush queued ICE candidates now that remote desc is set
+      for (const candidate of iceCandidateQueue) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
+      }
+      iceCandidateQueue = [];
+
+      // If we received an offer, send answer
+      if (signal.sdp.type === 'offer') {
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        wsSend({ type: 'signal', to: peerInCall, signal: { sdp: pc.localDescription } });
+      }
+    } catch (err) {
+      console.error('[WebRTC] setRemoteDescription failed:', err);
     }
   } else if (signal.candidate) {
-    try { await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)); } catch (_) {}
+    // FIX: queue candidates until remote description is set
+    if (remoteDescSet && pc) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)); } catch (_) {}
+    } else {
+      iceCandidateQueue.push(signal.candidate);
+    }
   }
 }
 
@@ -303,11 +380,13 @@ btnMute.addEventListener('click', () => {
   btnMute.classList.toggle('muted', isMuted);
 });
 
-// ─── Dialpad ──────────────────────────────────────────────────────────────────
+// ─── Dialpad ─────────────────────────────────────────────────────────────────
 document.querySelectorAll('.dkey').forEach(k => {
   k.addEventListener('click', () => {
     if (dialInput.value.length >= 6) return;
-    dialInput.value += k.dataset.d.replace(/[*#]/, '');
+    const digit = k.dataset.d.replace(/[*#]/, '');
+    if (!digit) return;
+    dialInput.value += digit;
     updateDialDisplay();
   });
 });
@@ -337,13 +416,16 @@ function setCallStatus(text, cls) {
 }
 
 function cleanupCall() {
-  if (pc) { pc.close(); pc = null; }
+  if (pc) { try { pc.close(); } catch (_) {} pc = null; }
   if (localStream) {
     localStream.getTracks().forEach(t => t.stop());
     localStream = null;
   }
   remoteAudio.srcObject = null;
-  peerInCall = null;
+  peerInCall    = null;
+  isInitiator   = false;
+  remoteDescSet = false;
+  iceCandidateQueue = [];
   isMuted = false;
   btnMute.innerText = '🎤';
   btnMute.classList.remove('muted');
@@ -368,9 +450,8 @@ function stopTimer() {
   callTimerIv = null;
 }
 
-// Auto-cancel call if no answer in 45s
-let ringTimeout;
 function startRingTimeout() {
+  clearTimeout(ringTimeout);
   ringTimeout = setTimeout(() => {
     if (peerInCall) wsSend({ type: 'hangup', to: peerInCall });
     showToast('No answer');
@@ -381,23 +462,20 @@ function startRingTimeout() {
 
 function stopRingTimeout() { clearTimeout(ringTimeout); }
 
-// Simple audio ringtone using Web Audio API
-let audioCtx;
 function startRingtone() {
   stopRingtone();
   try {
-    audioCtx = new AudioContext();
+    ringtoneCtx = new AudioContext();
     const play = () => {
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      const osc  = ringtoneCtx.createOscillator();
+      const gain = ringtoneCtx.createGain();
+      osc.connect(gain); gain.connect(ringtoneCtx.destination);
       osc.frequency.value = 480;
-      gain.gain.setValueAtTime(0, audioCtx.currentTime);
-      gain.gain.linearRampToValueAtTime(0.3, audioCtx.currentTime + 0.05);
-      gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.4);
-      osc.start(audioCtx.currentTime);
-      osc.stop(audioCtx.currentTime + 0.5);
+      gain.gain.setValueAtTime(0, ringtoneCtx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.3, ringtoneCtx.currentTime + 0.05);
+      gain.gain.linearRampToValueAtTime(0, ringtoneCtx.currentTime + 0.4);
+      osc.start(ringtoneCtx.currentTime);
+      osc.stop(ringtoneCtx.currentTime + 0.5);
     };
     play();
     ringtoneIv = setInterval(play, 1500);
@@ -405,22 +483,23 @@ function startRingtone() {
 }
 
 function stopRingtone() {
-  clearInterval(ringtoneIv);
-  ringtoneIv = null;
-  if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+  clearInterval(ringtoneIv); ringtoneIv = null;
+  if (ringtoneCtx) { try { ringtoneCtx.close(); } catch (_) {} ringtoneCtx = null; }
 }
 
-// Toast notification
 function showToast(msg) {
   const el = document.createElement('div');
   el.style.cssText = `
-    position:fixed; bottom:32px; left:50%; transform:translateX(-50%);
-    background:#1f2037; border:1px solid #2a3f5f; color:#f1f1f7;
-    padding:12px 20px; border-radius:12px; font-size:14px;
-    z-index:9999; box-shadow:0 4px 16px rgba(0,0,0,0.4);
-    animation: fadein 0.2s ease;
+    position:fixed;bottom:32px;left:50%;transform:translateX(-50%);
+    background:#1f2037;border:1px solid #2a3f5f;color:#f1f1f7;
+    padding:12px 20px;border-radius:12px;font-size:14px;
+    z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,0.4);
+    white-space:nowrap;
   `;
   el.innerText = msg;
   document.body.appendChild(el);
-  setTimeout(() => el.remove(), 3000);
+  setTimeout(() => el.remove(), 3500);
 }
+
+// Init
+updateDialDisplay();

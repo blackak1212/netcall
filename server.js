@@ -167,13 +167,20 @@ function handleMessage(peer, raw) {
     }
 
     // Target accepts the call → trigger WebRTC handshake
+    // Server assigns initiator role: CALLER (msg.to) creates the SDP offer
     case 'accept': {
       const caller = users.get(String(msg.to));
       if (!caller) return;
       caller.busy = true;
       peer.busy   = true;
-      caller.send({ type: 'call-accepted', from: peer.callId });
-      peer.send({ type: 'call-accepted', from: msg.to });
+      caller.send({ type: 'call-accepted', from: peer.callId, initiator: true });
+      peer.send({ type: 'call-accepted', from: msg.to, initiator: false });
+      break;
+    }
+
+    // Keep-alive ping from client (prevents Render sleep)
+    case 'ping': {
+      peer.send({ type: 'pong' });
       break;
     }
 
@@ -216,4 +223,19 @@ function handleDisconnect(peer) {
 httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`\n>>> NetCall Server running → http://localhost:${PORT}`);
   console.log('>>> Zero dependencies. Zero cost. Pure Node.js.\n');
+
+  // Self-ping every 14 minutes to prevent Render free tier from sleeping
+  // Render spins down after 15 min of no HTTP traffic
+  if (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL) {
+    const selfUrl = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL;
+    setInterval(() => {
+      const http_ = selfUrl.startsWith('https') ? require('https') : require('http');
+      http_.get(selfUrl, (res) => {
+        console.log(`[keep-alive] self-ping → ${res.statusCode}`);
+      }).on('error', (e) => {
+        console.log('[keep-alive] ping failed:', e.message);
+      });
+    }, 14 * 60 * 1000); // every 14 minutes
+    console.log(`>>> Keep-alive self-ping enabled → ${selfUrl}`);
+  }
 });
