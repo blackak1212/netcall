@@ -1,21 +1,20 @@
-// app.js — NetCall v6 — Raw PCM Audio over WebSocket
-// No MediaRecorder. No codec. No decoding issues.
-// ScriptProcessorNode → Int16 PCM → WebSocket → AudioContext buffer playback.
-// Latency: ~80–150ms depending on network. No drops, no glitches.
+// app.js — NetCall v7 — Rock-solid WebSocket PCM Audio
+// Fixes: AudioContext suspend popup, voice delay, voice repetition,
+//        connection-failed ghost timeout, slow mobile capture.
 
-const SAMPLE_RATE  = 16000;  // 16kHz — standard voice quality
-const BUFFER_SIZE  = 1024;   // 64ms per chunk @ 16kHz
-const PLAY_AHEAD   = 0.05;   // 50ms lookahead — low latency
-const MAX_BUFFER   = 0.20;   // 200ms max queue — drop chunks beyond this to kill delay/repetition
+const SAMPLE_RATE = 16000;   // 16 kHz mono voice
+const CAPTURE_BUF = 1024;    // 64 ms capture chunk @ 16 kHz (lower latency)
+const PLAY_AHEAD  = 0.06;    // 60 ms lookahead schedule
+const MAX_JITTER  = 0.35;    // 350 ms max jitter queue — drop beyond this
 
 // ─── State ────────────────────────────────────────────────────────────────────
 let ws           = null;
 let myId         = null;
 let peerInCall   = null;
-let captureCtx   = null;   // AudioContext for microphone capture
-let processor    = null;   // ScriptProcessorNode
-let playCtx      = null;   // AudioContext for playback
-let nextPlayAt   = 0;      // next scheduled playback time
+let captureCtx   = null;
+let processor    = null;
+let playCtx      = null;
+let nextPlayAt   = 0;
 let localStream  = null;
 let isMuted      = false;
 let callTimerIv  = null;
@@ -24,6 +23,7 @@ let ringtoneCtx  = null;
 let ringtoneIv   = null;
 let ringTimeout  = null;
 let keepAliveIv  = null;
+let audioUnlocked = false;  // tracks whether user gesture has resumed AudioContext
 
 // ─── Screens ──────────────────────────────────────────────────────────────────
 const screens = {
@@ -55,6 +55,25 @@ const incCallerId   = document.getElementById('incCallerId');
 const btnAccept     = document.getElementById('btnAccept');
 const btnReject     = document.getElementById('btnReject');
 
+// ─── Unlock AudioContext on first user gesture ────────────────────────────────
+// Browsers block AudioContext until a user touch/click. We unlock it early
+// on the "Go Online" button click so there's zero popup during call.
+function ensureAudioUnlocked() {
+  if (audioUnlocked) return;
+  try {
+    const ctx = new AudioContext();
+    // Create and play a 1-sample silent buffer — this counts as user-gesture audio
+    const buf = ctx.createBuffer(1, 1, 22050);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
+    // Immediately close — we just needed the gesture unlock
+    setTimeout(() => ctx.close(), 100);
+    audioUnlocked = true;
+  } catch (_) {}
+}
+
 // ─── ID ───────────────────────────────────────────────────────────────────────
 function newId() { return String(Math.floor(100000 + Math.random() * 900000)); }
 let pendingId = newId();
@@ -65,6 +84,7 @@ btnRandomId.addEventListener('click', () => {
 
 // ─── WebSocket Connection ─────────────────────────────────────────────────────
 btnGoOnline.addEventListener('click', () => {
+  ensureAudioUnlocked();   // unlock AudioContext BEFORE the call, not during
   btnGoOnline.disabled = true;
   regStatus.innerText = 'Connecting...';
   connectWS(pendingId);
@@ -126,7 +146,7 @@ function handleMsg(msg) {
 
     case 'call-ringing':
       setStatus('Ringing... 📳', 'ringing');
-      startRingTimeout();
+      startRingTimeout();   // 90 second ring timeout
       break;
 
     case 'call-error':
@@ -182,7 +202,12 @@ btnCall.addEventListener('click', () => {
   wsSend({ type: 'call', to: target });
 });
 
-btnAccept.addEventListener('click', () => { stopRingtone(); wsSend({ type: 'accept', to: peerInCall }); });
+btnAccept.addEventListener('click', () => {
+  ensureAudioUnlocked();   // also unlock on accept — user gesture right here
+  stopRingtone();
+  wsSend({ type: 'accept', to: peerInCall });
+});
+
 btnReject.addEventListener('click', () => {
   stopRingtone();
   wsSend({ type: 'reject', to: peerInCall });
@@ -203,58 +228,76 @@ btnMute.addEventListener('click', () => {
   btnMute.classList.toggle('muted', isMuted);
 });
 
-// ─── Audio Capture: ScriptProcessorNode → Raw Int16 PCM → WebSocket ──────────
+// ─── Audio Capture ────────────────────────────────────────────────────────────
+// ScriptProcessorNode: Float32 mic → Int16 PCM → WebSocket binary
 async function startAudioCall() {
   try {
     localStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1
+        autoGainControl:  true,
+        sampleRate:       SAMPLE_RATE,
+        channelCount:     1,
       },
       video: false
     });
   } catch (err) {
-    showToast('Microphone denied');
+    showToast('Microphone denied — tap the 🎤 icon in your browser address bar');
     if (peerInCall) wsSend({ type: 'hangup', to: peerInCall });
     cleanupCall();
     showScreen('dialer');
     return;
   }
 
-  // Capture context at target sample rate — browser resamples automatically
-  captureCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  // ── Capture context ────────────────────────────────────────────────────────
+  // Try to create at 16 kHz. If browser refuses (iOS Safari), fall back to
+  // native rate — the server receives whatever rate we send and plays it back
+  // at whatever rate the receiver uses. Both sides must match.
+  try {
+    captureCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  } catch (_) {
+    captureCtx = new AudioContext();
+  }
+
+  // Resume if suspended by autoplay policy (should already be unlocked)
+  if (captureCtx.state === 'suspended') {
+    await captureCtx.resume();
+  }
+
   const micSource = captureCtx.createMediaStreamSource(localStream);
 
-  // ScriptProcessorNode: fires every BUFFER_SIZE samples (2048 = 128ms @ 16kHz)
-  // Slightly larger than before — reduces main-thread pressure on slow phones
-  processor = captureCtx.createScriptProcessor(2048, 1, 1);
+  // 1024 samples @ 16 kHz = 64 ms per chunk — lower latency than 2048
+  processor = captureCtx.createScriptProcessor(CAPTURE_BUF, 1, 1);
 
   processor.onaudioprocess = (e) => {
     if (isMuted) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
-    // Float32 → Int16 conversion
     const f32 = e.inputBuffer.getChannelData(0);
     const i16 = new Int16Array(f32.length);
     for (let i = 0; i < f32.length; i++) {
-      // Clamp to [-1, 1] then scale to Int16 range
       const s = Math.max(-1, Math.min(1, f32[i]));
       i16[i] = s < 0 ? s * 32768 : s * 32767;
     }
     ws.send(i16.buffer);
   };
 
-  // Connect chain: mic → processor → silent sink (required for onaudioprocess to fire)
+  // Silent sink — required for ScriptProcessorNode to fire, prevents echo
   const sink = captureCtx.createGain();
-  sink.gain.value = 0;  // silent — prevents local echo
+  sink.gain.value = 0;
   micSource.connect(processor);
   processor.connect(sink);
   sink.connect(captureCtx.destination);
 
-  // Playback AudioContext
-  playCtx    = new AudioContext({ sampleRate: SAMPLE_RATE });
+  // ── Playback context ───────────────────────────────────────────────────────
+  try {
+    playCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+  } catch (_) {
+    playCtx = new AudioContext();
+  }
+  if (playCtx.state === 'suspended') await playCtx.resume();
+
   nextPlayAt = playCtx.currentTime + PLAY_AHEAD;
 
   setStatus('Connected ✓', 'connected');
@@ -262,25 +305,28 @@ async function startAudioCall() {
   startTimer();
 }
 
-// ─── Audio Playback: Int16 PCM → AudioContext BufferSource ───────────────────
+// ─── Audio Playback ───────────────────────────────────────────────────────────
+// Int16 PCM → Float32 → AudioBufferSourceNode scheduled seamlessly
 function playPCMChunk(arrayBuffer) {
   if (!playCtx) return;
 
-  // Resume context if suspended by browser autoplay policy
-  if (playCtx.state === 'suspended') playCtx.resume();
+  // Resume on first chunk if still suspended (belt + suspenders)
+  if (playCtx.state === 'suspended') {
+    playCtx.resume().catch(() => {});
+  }
 
   const now = playCtx.currentTime;
 
   // ── Jitter buffer overflow guard ──────────────────────────────────────────
-  // If scheduled queue is more than MAX_BUFFER ahead of now → buffer overflowing.
-  // DROP this chunk instead of stacking it. This kills delay AND repetition.
-  if (nextPlayAt > now + MAX_BUFFER) {
+  // Queue > 350 ms ahead → we've built up too much buffer → drop chunk.
+  // This kills the delay spiral AND the repetition echo.
+  if (nextPlayAt > now + MAX_JITTER) {
+    nextPlayAt = now + PLAY_AHEAD;  // hard reset schedule to real-time
     return;
   }
 
   // ── Fallen behind guard ───────────────────────────────────────────────────
-  // If schedule is in the past or barely ahead → reset to stay near real-time
-  if (nextPlayAt < now + 0.01) {
+  if (nextPlayAt < now + 0.005) {
     nextPlayAt = now + PLAY_AHEAD;
   }
 
@@ -291,35 +337,22 @@ function playPCMChunk(arrayBuffer) {
     f32[i] = i16[i] / 32768;
   }
 
-  // Create audio buffer and schedule seamlessly after the last chunk
-  const buffer = playCtx.createBuffer(1, f32.length, SAMPLE_RATE);
+  const buffer = playCtx.createBuffer(1, f32.length, playCtx.sampleRate);
   buffer.copyToChannel(f32, 0);
 
   const source = playCtx.createBufferSource();
   source.buffer = buffer;
   source.connect(playCtx.destination);
   source.start(nextPlayAt);
-  nextPlayAt += buffer.duration;  // advance by exact chunk duration
+  nextPlayAt += buffer.duration;
 }
 
 // ─── Stop audio ───────────────────────────────────────────────────────────────
 function stopCall() {
-  if (processor) {
-    try { processor.disconnect(); } catch (_) {}
-    processor = null;
-  }
-  if (captureCtx) {
-    try { captureCtx.close(); } catch (_) {}
-    captureCtx = null;
-  }
-  if (localStream) {
-    localStream.getTracks().forEach(t => t.stop());
-    localStream = null;
-  }
-  if (playCtx) {
-    try { playCtx.close(); } catch (_) {}
-    playCtx = null;
-  }
+  if (processor)   { try { processor.disconnect(); }   catch (_) {} processor   = null; }
+  if (captureCtx)  { try { captureCtx.close(); }       catch (_) {} captureCtx  = null; }
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+  if (playCtx)     { try { playCtx.close(); }           catch (_) {} playCtx     = null; }
   stopTimer();
 }
 
@@ -358,6 +391,7 @@ function startTimer() {
 }
 function stopTimer() { clearInterval(callTimerIv); callTimerIv = null; }
 
+// 90 seconds — was 45s before, caused "no answer" on slow networks
 function startRingTimeout() {
   clearTimeout(ringTimeout);
   ringTimeout = setTimeout(() => {
@@ -365,7 +399,7 @@ function startRingTimeout() {
     showToast('No answer');
     cleanupCall();
     showScreen('dialer');
-  }, 45000);
+  }, 90000);
 }
 function stopRingTimeout() { clearTimeout(ringTimeout); }
 

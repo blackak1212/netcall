@@ -23,6 +23,14 @@ const MIME = {
 
 const httpServer = http.createServer((req, res) => {
   let urlPath = new URL(req.url, 'http://localhost').pathname;
+
+  // Health-check endpoint — UptimeRobot / self-ping hit this
+  if (urlPath === '/ping' || urlPath === '/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(`ok users=${users.size} calls=${activeCalls.size / 2}`);
+    return;
+  }
+
   if (urlPath === '/') urlPath = '/index.html';
 
   const filePath = path.normalize(path.join(__dirname, 'public', urlPath));
@@ -262,8 +270,8 @@ httpServer.listen(PORT, '0.0.0.0', () => {
     const pinger = selfUrl.startsWith('https') ? require('https') : require('http');
 
     function ping() {
-      const req = pinger.get(selfUrl, (res) => {
-        console.log(`[keep-alive] pinged ${selfUrl} → ${res.statusCode}`);
+      const req = pinger.get(selfUrl + '/ping', (res) => {
+        console.log(`[keep-alive] pinged ${selfUrl}/ping → ${res.statusCode}`);
         res.resume(); // drain response body to free socket
       });
       req.on('error', (err) => {
