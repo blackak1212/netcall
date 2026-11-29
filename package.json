@@ -1,0 +1,12 @@
+{
+  "name": "netcall",
+  "version": "3.0.0",
+  "description": "Free self-hosted anonymous internet calling — no SIM, no login, no cost",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

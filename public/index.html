@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>NetCall</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- ── SCREEN 1: Register / My ID ── -->
+  <div class="screen active" id="screenRegister">
+    <div class="app-header">
+      <div class="app-logo">📞</div>
+      <h1>NetCall</h1>
+      <p class="tagline">Free · Anonymous · No SIM</p>
+    </div>
+
+    <div class="card">
+      <div class="my-id-label">Your Call ID</div>
+      <div class="my-id-value" id="myIdDisplay">------</div>
+      <div class="my-id-hint">Share this with friends so they can call you</div>
+
+      <div class="btn-row">
+        <button class="btn-outline" id="btnRandomId">🎲 New ID</button>
+        <button class="btn-primary" id="btnGoOnline">Go Online</button>
+      </div>
+    </div>
+
+    <div class="status-pill" id="regStatus">Not connected</div>
+  </div>
+
+  <!-- ── SCREEN 2: Dialer ── -->
+  <div class="screen" id="screenDialer">
+    <div class="topbar">
+      <div class="my-badge">Me: <strong id="myIdBadge">------</strong></div>
+      <div class="online-pill" id="onlinePill">🟢 Online</div>
+    </div>
+
+    <div class="display-area">
+      <div class="dial-number" id="dialNumber">Enter Call ID</div>
+      <div class="dial-hint">6-digit ID of the person to call</div>
+    </div>
+
+    <div class="num-input-row">
+      <input type="tel" id="dialInput" placeholder="000000" maxlength="6" inputmode="numeric" />
+      <button class="clear-key" id="clearKey">⌫</button>
+    </div>
+
+    <div class="dialpad">
+      <button class="dkey" data-d="1">1<span></span></button>
+      <button class="dkey" data-d="2">2<span>ABC</span></button>
+      <button class="dkey" data-d="3">3<span>DEF</span></button>
+      <button class="dkey" data-d="4">4<span>GHI</span></button>
+      <button class="dkey" data-d="5">5<span>JKL</span></button>
+      <button class="dkey" data-d="6">6<span>MNO</span></button>
+      <button class="dkey" data-d="7">7<span>PQRS</span></button>
+      <button class="dkey" data-d="8">8<span>TUV</span></button>
+      <button class="dkey" data-d="9">9<span>WXYZ</span></button>
+      <button class="dkey" data-d="*">*<span></span></button>
+      <button class="dkey" data-d="0">0<span>+</span></button>
+      <button class="dkey" data-d="#">#<span></span></button>
+    </div>
+
+    <div class="call-action">
+      <button class="call-btn" id="btnCall">📞</button>
+    </div>
+  </div>
+
+  <!-- ── SCREEN 3: Active Call ── -->
+  <div class="screen" id="screenCall">
+    <div class="call-screen-inner">
+      <div class="call-avatar" id="callAvatar">👤</div>
+      <div class="call-peer-id" id="callPeerId">------</div>
+      <div class="call-status-txt" id="callStatusTxt">Calling...</div>
+      <div class="call-timer" id="callTimerTxt" style="display:none">00:00</div>
+
+      <div class="call-controls">
+        <button class="ctrl-btn" id="btnMute">🎤</button>
+        <button class="ctrl-btn hangup" id="btnHangup">📵</button>
+        <button class="ctrl-btn" id="btnSpeaker">🔊</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── SCREEN 4: Incoming Call ── -->
+  <div class="screen" id="screenIncoming">
+    <div class="incoming-inner">
+      <div class="inc-avatar">📲</div>
+      <div class="inc-label">Incoming Call</div>
+      <div class="inc-caller-id" id="incCallerId">------</div>
+
+      <div class="inc-buttons">
+        <button class="inc-btn reject" id="btnReject">📵 Reject</button>
+        <button class="inc-btn accept" id="btnAccept">📞 Accept</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hidden audio element for remote stream -->
+  <audio id="remoteAudio" autoplay playsinline></audio>
+
+  <script src="app.js"></script>
+</body>
+</html>
