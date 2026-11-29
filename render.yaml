@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: netcall
+    env: node
+    plan: free
+    branch: master
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: PORT
+        value: 10000
+    autoDeploy: true
