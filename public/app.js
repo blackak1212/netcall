@@ -1,279 +1,222 @@
-// app.js — NetCall India
-// Uses Plivo Browser SDK for WebRTC voice to Indian mobile numbers
-// Caller ID shown to recipient: set by SPOOF_CALLERID env var on server
+// app.js — NetCall India Caller Side
+// Flow: dial number → WebSocket room created → server SMSes the link
+// → callee taps link → WebRTC P2P voice connects
 
-// Plivo Browser SDK loaded via CDN in index.html
-let plivoClient = null;
-let activeCallUUID = null;
-let isMuted  = false;
-let timerIv  = null;
-let timerSec = 0;
-let pollIv   = null;
+const ICE = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'turn:openrelay.metered.ca:80',      username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443',     username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+];
 
-// ── DOM ──────────────────────────────────────────────────────────
-const numberInput    = document.getElementById('numberInput');
-const callNumber     = document.getElementById('callNumber');
-const callState      = document.getElementById('callState');
-const callTimer      = document.getElementById('callTimer');
-const btnCall        = document.getElementById('btnCall');
-const btnHangup      = document.getElementById('btnHangup');
-const btnMute        = document.getElementById('btnMute');
-const backspaceBtn   = document.getElementById('backspaceBtn');
-const idleControls   = document.getElementById('idleControls');
-const activeControls = document.getElementById('activeControls');
-const regDot         = document.getElementById('regStatus');
-const regLabel       = document.getElementById('regLabel');
+let ws          = null;
+let pc          = null;
+let localStream = null;
+let roomId      = null;
+let isMuted     = false;
+let timerIv     = null;
+let timerSec    = 0;
 
-// ── Number helpers ───────────────────────────────────────────────
-function formatDisplay(num) {
-  if (!num) return '+91 __ __ __ __ __';
-  const d = num.replace(/\D/g, '').slice(0, 10);
-  return '+91 ' + (d.slice(0, 5) + (d.length > 5 ? ' ' + d.slice(5) : ''));
-}
+// ── DOM ──────────────────────────────────────────────────────
+const numberInput   = document.getElementById('numberInput');
+const callNumber    = document.getElementById('callNumber');
+const callState     = document.getElementById('callState');
+const callTimer     = document.getElementById('callTimer');
+const btnCall       = document.getElementById('btnCall');
+const btnHangup     = document.getElementById('btnHangup');
+const btnMute       = document.getElementById('btnMute');
+const backspaceBtn  = document.getElementById('backspaceBtn');
+const idleControls  = document.getElementById('idleControls');
+const activeControls= document.getElementById('activeControls');
+const statusLabel   = document.getElementById('statusLabel');
+const linkBox       = document.getElementById('linkBox');
+const linkUrl       = document.getElementById('linkUrl');
+const copyBtn       = document.getElementById('copyBtn');
+const remoteAudio   = document.getElementById('remoteAudio');
 
-function isValidIndian(num) {
-  const d = num.replace(/\D/g, '');
-  return /^[6-9]\d{9}$/.test(d) ? d : null;
-}
-
-// ── Dialpad ──────────────────────────────────────────────────────
+// ── Dialpad ──────────────────────────────────────────────────
 document.querySelectorAll('.dkey').forEach(k => {
   k.addEventListener('click', () => {
     if (/\d/.test(k.dataset.n) && numberInput.value.length < 10) {
-      numberInput.value += k.dataset.n;
-      updateDisplay();
+      numberInput.value += k.dataset.n; updateDisplay();
     }
   });
 });
-
-backspaceBtn.addEventListener('click', () => {
-  numberInput.value = numberInput.value.slice(0, -1);
-  updateDisplay();
-});
-
-let bkHold;
-backspaceBtn.addEventListener('mousedown', () => {
-  bkHold = setTimeout(() => { numberInput.value = ''; updateDisplay(); }, 600);
-});
-backspaceBtn.addEventListener('mouseup', () => clearTimeout(bkHold));
-
-numberInput.addEventListener('input', () => {
-  numberInput.value = numberInput.value.replace(/\D/g, '').slice(0, 10);
-  updateDisplay();
-});
+backspaceBtn.addEventListener('click', () => { numberInput.value = numberInput.value.slice(0,-1); updateDisplay(); });
+let bkH; backspaceBtn.addEventListener('mousedown',()=>{bkH=setTimeout(()=>{numberInput.value='';updateDisplay();},600);}); backspaceBtn.addEventListener('mouseup',()=>clearTimeout(bkH));
+numberInput.addEventListener('input',()=>{ numberInput.value=numberInput.value.replace(/\D/g,'').slice(0,10); updateDisplay(); });
 
 function updateDisplay() {
-  callNumber.innerText = formatDisplay(numberInput.value);
+  const d = numberInput.value;
+  callNumber.innerText = '+91 ' + (d.slice(0,5) + (d.length>5?' '+d.slice(5):'')) || '+91 __ __ __ __ __';
 }
 
-// ── Init Plivo SDK ───────────────────────────────────────────────
-async function initPlivo() {
-  setReg('offline', 'Connecting to server...');
+function isValidIndian(n) { return /^[6-9]\d{9}$/.test(n.replace(/\D/g,'')); }
 
-  try {
-    const res  = await fetch('/api/health');
-    const data = await res.json();
-
-    if (!data.configured) {
-      setReg('error', 'Server needs Plivo credentials');
-      return;
-    }
-  } catch (e) {
-    setReg('error', 'Server unreachable');
-    return;
-  }
-
-  // Plivo browser SDK requires a token from server
-  try {
-    const r   = await fetch('/api/token');
-    const tok = await r.json();
-
-    if (!tok.token) {
-      setReg('error', 'Token error — check server config');
-      return;
-    }
-
-    // Initialize Plivo Phone object
-    plivoClient = new Plivo.Phone();
-    plivoClient.setRingTone(false);
-    plivoClient.setRingToneBack(false);
-
-    plivoClient.on('onLogin', () => {
-      setReg('online', '✓ Ready — Enter Indian Number');
-    });
-
-    plivoClient.on('onLoginFailed', () => {
-      setReg('error', 'Auth failed');
-    });
-
-    plivoClient.on('onCallRemoteRinging', () => {
-      setStatus('Ringing... 📳', 'ringing');
-    });
-
-    plivoClient.on('onCallAnswered', () => {
-      setStatus('Connected', 'connected');
-      callTimer.style.display = 'block';
-      startTimer();
-    });
-
-    plivoClient.on('onCallTerminated', () => {
-      setStatus('Call Ended', '');
-      endCallUI();
-    });
-
-    plivoClient.on('onCallFailed', (cause) => {
-      const msg = {
-        'BUSY':          '🔴 Busy',
-        'REJECTED':      'Call Rejected',
-        'NO_ANSWER':     'No Answer',
-        'USER_DENIED_MEDIA_ACCESS': 'Mic Permission Denied',
-      }[cause] || 'Call Failed';
-      setStatus(msg, 'error');
-      endCallUI();
-    });
-
-    plivoClient.login(tok.username, tok.token);
-
-  } catch (err) {
-    setReg('error', 'Init failed: ' + err.message);
-  }
-}
-
-// ── CALL ─────────────────────────────────────────────────────────
+// ── CALL ─────────────────────────────────────────────────────
 btnCall.addEventListener('click', async () => {
-  const valid = isValidIndian(numberInput.value);
-  if (!valid) {
-    setStatus('Enter valid 10-digit Indian number', 'error');
-    return;
-  }
+  const phone = numberInput.value.trim();
+  if (!isValidIndian(phone)) { setStatus('Enter valid 10-digit Indian number','error'); return; }
 
-  if (!plivoClient) {
-    setStatus('Not connected — reload page', 'error');
-    return;
-  }
+  setStatus('Connecting...','ringing');
+  idleControls.classList.add('hidden');
+  activeControls.classList.remove('hidden');
+  btnCall.disabled = true;
 
-  setUI('active');
-  setStatus('Initiating call...', 'ringing');
-
-  try {
-    // POST to our server which calls Plivo REST API
-    // Server applies SPOOF_CALLERID from env variable
-    const res  = await fetch('/api/call', {
-      method:  'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify({ to: valid }),
-    });
-    const data = await res.json();
-
-    if (!res.ok) {
-      setStatus('❌ ' + (data.error || 'Call failed'), 'error');
-      endCallUI();
-      return;
-    }
-
-    activeCallUUID = data.request_uuid || data.call_uuid || null;
-    setStatus('Ringing... 📳', 'ringing');
-
-    // Poll status every 2s
-    if (activeCallUUID) {
-      pollIv = setInterval(() => pollCallStatus(activeCallUUID), 2000);
-    }
-
-  } catch (err) {
-    setStatus('❌ ' + err.message, 'error');
-    endCallUI();
-  }
+  // 1. Connect WebSocket and create room
+  connectWS(phone);
 });
 
-async function pollCallStatus(uuid) {
-  try {
-    const res  = await fetch(`/api/status/${uuid}`);
-    const data = await res.json();
-    const st   = data.call_state || data.status || '';
+function connectWS(phone) {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}`);
 
-    if (st === 'ANSWER') {
-      clearInterval(pollIv);
-      setStatus('Connected', 'connected');
-      callTimer.style.display = 'block';
-      startTimer();
-    } else if (['HANGUP', 'FAILED', 'BUSY', 'NO_ANSWER'].includes(st)) {
-      clearInterval(pollIv);
-      setStatus(st === 'HANGUP' ? 'Call Ended' : st, '');
-      endCallUI();
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'caller-join', to: phone }));
+  };
+
+  ws.onmessage = async (evt) => {
+    const msg = JSON.parse(evt.data);
+
+    if (msg.type === 'room-created') {
+      roomId = msg.roomId;
+      // 2. Tell server to SMS the callee
+      const res  = await fetch('/api/ring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, roomId }),
+      });
+      const data = await res.json();
+
+      if (data.smsSent) {
+        setStatus('📳 Ringing — SMS sent to +91' + phone,'ringing');
+      } else {
+        // SMS quota used — show shareable link
+        setStatus('Share the link below — SMS quota used today','ringing');
+        linkBox.classList.remove('hidden');
+        linkUrl.innerText = data.link;
+      }
     }
-  } catch (_) {}
+
+    if (msg.type === 'callee-joined') {
+      setStatus('Peer connected — establishing audio...','ringing');
+    }
+
+    if (msg.type === 'start-webrtc' && msg.initiator) {
+      await startWebRTC(true);
+    }
+
+    if (msg.type === 'signal') {
+      await handleSignal(msg.signal);
+    }
+
+    if (msg.type === 'hangup') {
+      setStatus('Call Ended','');
+      endCall();
+    }
+  };
+
+  ws.onclose = () => { if (roomId) { setStatus('Disconnected','error'); endCall(); } };
 }
 
-// ── HANGUP ───────────────────────────────────────────────────────
-btnHangup.addEventListener('click', async () => {
-  if (activeCallUUID) {
-    fetch(`/api/hangup/${activeCallUUID}`, { method: 'POST' }).catch(() => {});
+// ── WebRTC ───────────────────────────────────────────────────
+async function startWebRTC(initiator) {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true },
+      video: false,
+    });
+  } catch {
+    setStatus('Mic access denied','error');
+    endCall(); return;
   }
-  if (plivoClient) {
-    try { plivoClient.hangup(); } catch (_) {}
-  }
-  endCallUI();
-});
 
-// ── MUTE ─────────────────────────────────────────────────────────
+  pc = new RTCPeerConnection({ iceServers: ICE });
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+  pc.ontrack = evt => {
+    remoteAudio.srcObject = evt.streams[0];
+    setStatus('Connected ✓','connected');
+    callTimer.style.display = 'block';
+    linkBox.classList.add('hidden');
+    startTimer();
+  };
+
+  pc.onicecandidate = evt => {
+    if (evt.candidate) wsSend({ type:'signal', signal:{ candidate: evt.candidate } });
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc && (pc.connectionState==='failed'||pc.connectionState==='disconnected')) {
+      setStatus('Connection lost','error'); endCall();
+    }
+  };
+
+  if (initiator) {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    wsSend({ type:'signal', signal:{ sdp: pc.localDescription } });
+  }
+}
+
+async function handleSignal(signal) {
+  if (!pc) await startWebRTC(false);
+  if (signal.sdp) {
+    await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+    if (signal.sdp.type === 'offer') {
+      const ans = await pc.createAnswer();
+      await pc.setLocalDescription(ans);
+      wsSend({ type:'signal', signal:{ sdp: pc.localDescription } });
+    }
+  } else if (signal.candidate) {
+    try { await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)); } catch(_){}
+  }
+}
+
+// ── Controls ─────────────────────────────────────────────────
+btnHangup.addEventListener('click', () => { wsSend({type:'hangup'}); endCall(); });
 btnMute.addEventListener('click', () => {
-  if (!plivoClient) return;
+  if (!localStream) return;
   isMuted = !isMuted;
-  isMuted ? plivoClient.mute() : plivoClient.unmute();
+  localStream.getAudioTracks().forEach(t => t.enabled = !isMuted);
   btnMute.innerText = isMuted ? '🔇' : '🎤';
   btnMute.classList.toggle('muted', isMuted);
 });
 
-// ── UI helpers ───────────────────────────────────────────────────
-function setReg(type, text) {
-  regDot.className = 'reg-dot ' + type;
-  regLabel.innerText = text;
-}
+copyBtn.addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(linkUrl.innerText); copyBtn.innerText = 'Copied!'; setTimeout(()=>copyBtn.innerText='Copy Link',2000); }
+  catch { linkUrl.select && linkUrl.select(); }
+});
+
+// ── Helpers ──────────────────────────────────────────────────
+function wsSend(obj) { if (ws && ws.readyState===1) ws.send(JSON.stringify(obj)); }
 
 function setStatus(text, cls) {
   callState.innerText = text;
-  callState.className = 'call-state ' + (cls || '');
+  callState.className = 'call-state ' + (cls||'');
 }
 
-function setUI(state) {
-  if (state === 'active') {
-    idleControls.classList.add('hidden');
-    activeControls.classList.remove('hidden');
-    btnCall.disabled = true;
-  } else {
-    idleControls.classList.remove('hidden');
-    activeControls.classList.add('hidden');
-    btnCall.disabled = false;
-  }
-}
-
-function endCallUI() {
-  clearInterval(pollIv);
-  stopTimer();
-  callTimer.style.display = 'none';
-  isMuted = false;
+function endCall() {
+  if (pc) { pc.close(); pc = null; }
+  if (localStream) { localStream.getTracks().forEach(t=>t.stop()); localStream=null; }
+  if (ws) { ws.close(); ws=null; }
+  remoteAudio.srcObject = null;
+  roomId = null; isMuted = false;
   btnMute.innerText = '🎤';
   btnMute.classList.remove('muted');
-  activeCallUUID = null;
-  setUI('idle');
+  stopTimer();
+  callTimer.style.display = 'none';
+  linkBox.classList.add('hidden');
+  idleControls.classList.remove('hidden');
+  activeControls.classList.add('hidden');
+  btnCall.disabled = false;
 }
 
 function startTimer() {
-  stopTimer();
-  timerSec = 0;
-  timerIv  = setInterval(() => {
-    timerSec++;
-    const m = String(Math.floor(timerSec / 60)).padStart(2, '0');
-    const s = String(timerSec % 60).padStart(2, '0');
-    callTimer.innerText = `${m}:${s}`;
-  }, 1000);
+  stopTimer(); timerSec=0;
+  timerIv = setInterval(()=>{ timerSec++; const m=String(Math.floor(timerSec/60)).padStart(2,'0'),s=String(timerSec%60).padStart(2,'0'); callTimer.innerText=`${m}:${s}`; },1000);
 }
+function stopTimer() { clearInterval(timerIv); timerIv=null; }
 
-function stopTimer() {
-  clearInterval(timerIv);
-  timerIv = null;
-}
-
-// ── Boot ─────────────────────────────────────────────────────────
 updateDisplay();
-initPlivo();

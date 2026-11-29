@@ -1,265 +1,231 @@
-// server.js — NetCall India Backend
-// Generates Plivo browser tokens + handles outbound calls
-// Deploy on Render (free) — no Asterisk, no VPS needed
+// server.js — NetCall India v4
+// P2P WebRTC calling + SMS link delivery
+// When you "call" a number → they get SMS with a join link
+// They tap it → call connects in their browser
+// Zero PSTN cost. Zero third-party paid services.
 
-const http = require('http');
-const fs   = require('fs');
-const path = require('path');
+const http   = require('http');
+const fs     = require('fs');
+const path   = require('path');
 const crypto = require('crypto');
+const https  = require('https');
 
-// ── Load .env ──────────────────────────────────────────────────
-function loadEnv() {
-  const p = path.join(__dirname, '.env');
-  if (!fs.existsSync(p)) return;
-  fs.readFileSync(p, 'utf-8').split('\n').forEach(line => {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) return;
-    const eq = t.indexOf('=');
-    if (eq < 0) return;
-    const k = t.slice(0, eq).trim();
-    const v = t.slice(eq + 1).trim();
-    if (!process.env[k]) process.env[k] = v;
-  });
-}
-loadEnv();
+const PORT = process.env.PORT || 3000;
 
-const PLIVO_AUTH_ID    = process.env.PLIVO_AUTH_ID    || '';
-const PLIVO_AUTH_TOKEN = process.env.PLIVO_AUTH_TOKEN || '';
-const PLIVO_NUMBER     = process.env.PLIVO_NUMBER     || '';
-const SPOOF_CALLERID   = process.env.SPOOF_CALLERID   || PLIVO_NUMBER;
-const PORT             = process.env.PORT             || 3000;
+// ─── Active call rooms ─────────────────────────────────────────
+// roomId → { caller: ws, callee: ws|null, to: phone, created: Date }
+const rooms = new Map();
 
-// ── MIME types ─────────────────────────────────────────────────
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.css':  'text/css; charset=utf-8',
-  '.js':   'application/javascript; charset=utf-8',
-  '.json': 'application/json',
-};
+// ─── WebSocket (RFC 6455 from scratch) ────────────────────────
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
-// ── Helpers ────────────────────────────────────────────────────
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', c => body += c);
-    req.on('end', () => {
-      try { resolve(JSON.parse(body || '{}')); }
-      catch { resolve({}); }
-    });
-    req.on('error', reject);
-  });
-}
+function upgradeWS(req, socket) {
+  const key = req.headers['sec-websocket-key'];
+  if (!key) { socket.destroy(); return; }
+  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  socket.write(['HTTP/1.1 101 Switching Protocols','Upgrade: websocket','Connection: Upgrade',`Sec-WebSocket-Accept: ${accept}`,'\r\n'].join('\r\n'));
 
-function sendJSON(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(body);
-}
+  const peer = { socket, roomId: null, role: null, readyState: 1 };
+  peer.send = (obj) => {
+    if (peer.readyState !== 1 || socket.destroyed) return;
+    const buf = Buffer.from(JSON.stringify(obj));
+    const len = buf.length;
+    let hdr;
+    if (len < 126)       { hdr = Buffer.from([0x81, len]); }
+    else if (len < 65536){ hdr = Buffer.alloc(4); hdr[0]=0x81; hdr[1]=126; hdr.writeUInt16BE(len,2); }
+    else                 { hdr = Buffer.alloc(10); hdr[0]=0x81; hdr[1]=127; hdr.writeBigUInt64BE(BigInt(len),2); }
+    try { socket.write(Buffer.concat([hdr, buf])); } catch(_){}
+  };
 
-// ── Plivo JWT token for browser SDK ───────────────────────────
-// Plivo Access Token spec:
-// Header: { alg: "HS256", typ: "JWT" }
-// Payload: { jti, iss, sub, nbf, exp, grants: { voice: { ... } } }
-function base64url(buf) {
-  return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
-}
-
-function generatePlivoToken(username) {
-  if (!PLIVO_AUTH_ID || !PLIVO_AUTH_TOKEN) {
-    return null;
-  }
-  const header  = base64url(Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
-  const now     = Math.floor(Date.now() / 1000);
-  const payload = base64url(Buffer.from(JSON.stringify({
-    jti:    `${PLIVO_AUTH_ID}-${Date.now()}`,
-    iss:    PLIVO_AUTH_ID,
-    sub:    username,
-    nbf:    now,
-    exp:    now + 3600,
-    grants: {
-      voice: {
-        outgoing_allow: true,
-        app: null,
-      }
+  let buf = Buffer.alloc(0);
+  socket.on('data', chunk => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const op = buf[0] & 0x0f;
+      if (op === 0x8) { peer.readyState = 3; socket.end(); return; }
+      const masked = !!(buf[1] & 0x80);
+      let pLen = buf[1] & 0x7f, off = 2;
+      if (pLen === 126) { if (buf.length < 4) return; pLen = buf.readUInt16BE(2); off = 4; }
+      else if (pLen === 127) { if (buf.length < 10) return; pLen = Number(buf.readBigUInt64BE(2)); off = 10; }
+      const msk = masked ? 4 : 0;
+      if (buf.length < off + msk + pLen) return;
+      const mask = masked ? buf.slice(off, off+4) : null; off += msk;
+      const raw  = buf.slice(off, off+pLen);
+      const data = Buffer.alloc(pLen);
+      if (masked && mask) for (let i=0;i<pLen;i++) data[i]=raw[i]^mask[i%4]; else raw.copy(data);
+      buf = buf.slice(off+pLen);
+      if (op === 0x1) handleMsg(peer, data.toString());
     }
-  })));
-
-  const sig = base64url(
-    crypto.createHmac('sha256', PLIVO_AUTH_TOKEN)
-          .update(`${header}.${payload}`)
-          .digest()
-  );
-
-  return `${header}.${payload}.${sig}`;
+  });
+  socket.on('close', () => { peer.readyState = 3; handleLeave(peer); });
+  socket.on('error', () => { peer.readyState = 3; handleLeave(peer); });
 }
 
-// ── Plivo outbound call via REST API ──────────────────────────
-async function plivoCall(to, from) {
-  const url = `https://api.plivo.com/v1/Account/${PLIVO_AUTH_ID}/Call/`;
-  const body = JSON.stringify({
-    to:         `+91${to}`,
-    from:       from || PLIVO_NUMBER,
-    answer_url: `https://netcall-g883.onrender.com/api/twiml`,
-    answer_method: 'GET',
-    caller_name: '',
-  });
+function handleMsg(peer, raw) {
+  let msg; try { msg = JSON.parse(raw); } catch { return; }
 
-  const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
+  switch (msg.type) {
 
-  return new Promise((resolve, reject) => {
-    const { request } = require('https');
-    const u = new URL(url);
-    const req = request({
-      hostname: u.hostname,
-      path:     u.pathname,
+    case 'caller-join': {
+      // Caller creates a room and waits for callee
+      const roomId = crypto.randomBytes(4).toString('hex').toUpperCase();
+      peer.roomId = roomId;
+      peer.role   = 'caller';
+      rooms.set(roomId, { caller: peer, callee: null, to: msg.to, created: Date.now() });
+      peer.send({ type: 'room-created', roomId });
+      console.log(`[+] Room ${roomId} created for call to ${msg.to}`);
+      break;
+    }
+
+    case 'callee-join': {
+      // Callee tapped the SMS link, joins room
+      const roomId = msg.roomId;
+      const room   = rooms.get(roomId);
+      if (!room) { peer.send({ type: 'error', msg: 'Call link expired or invalid.' }); return; }
+      room.callee  = peer;
+      peer.roomId  = roomId;
+      peer.role    = 'callee';
+      // Notify both sides to start WebRTC
+      room.caller.send({ type: 'callee-joined' });
+      peer.send({ type: 'start-webrtc', initiator: false });
+      room.caller.send({ type: 'start-webrtc', initiator: true });
+      console.log(`[+] Callee joined room ${roomId}`);
+      break;
+    }
+
+    case 'signal': {
+      const room = rooms.get(peer.roomId);
+      if (!room) return;
+      const target = peer.role === 'caller' ? room.callee : room.caller;
+      if (target) target.send({ type: 'signal', signal: msg.signal });
+      break;
+    }
+
+    case 'hangup': {
+      const room = rooms.get(peer.roomId);
+      if (!room) return;
+      const other = peer.role === 'caller' ? room.callee : room.caller;
+      if (other) other.send({ type: 'hangup' });
+      rooms.delete(peer.roomId);
+      break;
+    }
+  }
+}
+
+function handleLeave(peer) {
+  if (!peer.roomId) return;
+  const room = rooms.get(peer.roomId);
+  if (!room) return;
+  const other = peer.role === 'caller' ? room.callee : room.caller;
+  if (other) other.send({ type: 'hangup' });
+  rooms.delete(peer.roomId);
+}
+
+// ─── Send SMS via TextBelt (free, 1/day, no signup) ───────────
+// Falls back to just showing the link if SMS fails
+function sendSMS(phone, link, roomId) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({
+      phone:  `+91${phone}`,
+      message: `Incoming call! Tap to answer: ${link}`,
+      key:    'textbelt',  // 'textbelt' = free tier (1 SMS/day)
+    });
+
+    const req = https.request({
+      hostname: 'textbelt.com',
+      path:     '/text',
       method:   'POST',
-      headers:  {
-        'Authorization': `Basic ${auth}`,
-        'Content-Type':  'application/json',
-        'Content-Length': Buffer.byteLength(body),
-      }
+      headers:  { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
     }, res => {
       let data = '';
       res.on('data', c => data += c);
       res.on('end', () => {
-        try { resolve({ status: res.statusCode, data: JSON.parse(data) }); }
-        catch { resolve({ status: res.statusCode, data }); }
+        try {
+          const r = JSON.parse(data);
+          console.log(`[SMS] ${phone}: ${r.success ? 'sent' : 'failed - ' + r.error}`);
+          resolve(r);
+        } catch { resolve({ success: false }); }
       });
     });
-    req.on('error', reject);
+
+    req.on('error', () => resolve({ success: false }));
     req.write(body);
     req.end();
   });
 }
 
-// ── HTTP Server ────────────────────────────────────────────────
-const server = http.createServer(async (req, res) => {
-  const url    = new URL(req.url, `http://localhost`);
-  const method = req.method.toUpperCase();
+// ─── HTTP + API ────────────────────────────────────────────────
+const MIME = { '.html':'text/html;charset=utf-8','.css':'text/css;charset=utf-8','.js':'application/javascript;charset=utf-8' };
 
-  // CORS preflight
-  if (method === 'OPTIONS') {
-    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' });
+function readBody(req) {
+  return new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>{ try{r(JSON.parse(b||'{}'));}catch{r({});} }); });
+}
+
+function json(res, code, obj) {
+  const b = JSON.stringify(obj);
+  res.writeHead(code, {'Content-Type':'application/json','Access-Control-Allow-Origin':'*'});
+  res.end(b);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const { pathname } = url;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*'});
     return res.end();
   }
 
-  // ── API: Get browser token ─────────────────────────────────
-  if (url.pathname === '/api/token' && method === 'GET') {
-    const username = 'caller_' + crypto.randomBytes(4).toString('hex');
-    const token    = generatePlivoToken(username);
-    if (!token) {
-      return sendJSON(res, 503, { error: 'Plivo credentials not configured' });
-    }
-    return sendJSON(res, 200, { token, username });
-  }
+  // ── POST /api/ring — caller "dials", server SMSes the link ──
+  if (pathname === '/api/ring' && req.method === 'POST') {
+    const body  = await readBody(req);
+    const phone = (body.phone || '').replace(/\D/g,'');
+    const roomId = body.roomId;
 
-  // ── API: Make outbound call ────────────────────────────────
-  if (url.pathname === '/api/call' && method === 'POST') {
-    const body = await readBody(req);
-    const to   = (body.to || '').replace(/\D/g, '');
-
-    if (!/^[6-9]\d{9}$/.test(to)) {
-      return sendJSON(res, 400, { error: 'Invalid Indian mobile number' });
+    if (!/^[6-9]\d{9}$/.test(phone)) {
+      return json(res, 400, { error: 'Invalid Indian mobile number' });
     }
 
-    // Use SPOOF_CALLERID if set, else Plivo number
-    const from = SPOOF_CALLERID || PLIVO_NUMBER;
-
-    try {
-      const result = await plivoCall(to, from);
-      return sendJSON(res, result.status === 201 ? 200 : result.status, result.data);
-    } catch (err) {
-      return sendJSON(res, 500, { error: err.message });
+    if (!roomId || !rooms.has(roomId)) {
+      return json(res, 400, { error: 'Room not found — create room first via WebSocket' });
     }
-  }
 
-  // ── API: Call status ───────────────────────────────────────
-  if (url.pathname.startsWith('/api/status/') && method === 'GET') {
-    const uuid = url.pathname.split('/').pop();
-    const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
-    const { request } = require('https');
+    // Build the join link
+    const baseUrl = process.env.PUBLIC_URL ||
+      `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host}`;
+    const link = `${baseUrl}/answer.html?room=${roomId}`;
 
-    return new Promise((resolve) => {
-      const r = request({
-        hostname: 'api.plivo.com',
-        path:     `/v1/Account/${PLIVO_AUTH_ID}/Call/${uuid}/`,
-        method:   'GET',
-        headers:  { 'Authorization': `Basic ${auth}` }
-      }, apiRes => {
-        let data = '';
-        apiRes.on('data', c => data += c);
-        apiRes.on('end', () => {
-          try { sendJSON(res, apiRes.statusCode, JSON.parse(data)); }
-          catch { sendJSON(res, 500, { error: 'parse error' }); }
-          resolve();
-        });
-      });
-      r.on('error', () => { sendJSON(res, 500, { error: 'API unreachable' }); resolve(); });
-      r.end();
+    // SMS it
+    const smsResult = await sendSMS(phone, link, roomId);
+
+    return json(res, 200, {
+      success: true,
+      smsSent: smsResult.success,
+      link,         // Always return the link so caller can share manually if SMS fails
+      roomId,
+      note: smsResult.success
+        ? 'SMS sent — they will receive a tap-to-answer link'
+        : 'SMS free quota used. Share this link manually: ' + link
     });
   }
 
-  // ── API: Hangup ────────────────────────────────────────────
-  if (url.pathname.startsWith('/api/hangup/') && method === 'POST') {
-    const uuid = url.pathname.split('/').pop();
-    const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
-    const { request } = require('https');
-
-    return new Promise((resolve) => {
-      const r = request({
-        hostname: 'api.plivo.com',
-        path:     `/v1/Account/${PLIVO_AUTH_ID}/Call/${uuid}/`,
-        method:   'DELETE',
-        headers:  { 'Authorization': `Basic ${auth}` }
-      }, apiRes => {
-        sendJSON(res, 200, { ok: true, status: apiRes.statusCode });
-        resolve();
-      });
-      r.on('error', () => { sendJSON(res, 500, { error: 'API unreachable' }); resolve(); });
-      r.end();
-    });
-  }
-
-  // ── TwiML-style XML for Plivo answer_url ──────────────────
-  if (url.pathname === '/api/twiml' && method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'text/xml' });
-    return res.end(`<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Speak language="en-IN">Connecting your call.</Speak>
-</Response>`);
-  }
-
-  // ── Health check ──────────────────────────────────────────
-  if (url.pathname === '/api/health') {
-    return sendJSON(res, 200, {
-      status: 'ok',
-      configured: !!(PLIVO_AUTH_ID && PLIVO_AUTH_TOKEN && PLIVO_NUMBER)
-    });
-  }
-
-  // ── Static files ──────────────────────────────────────────
-  let filePath = url.pathname === '/' ? '/index.html' : url.pathname;
-  const full   = path.normalize(path.join(__dirname, 'public', filePath));
-  const pub    = path.normalize(path.join(__dirname, 'public'));
-
-  if (!full.startsWith(pub)) {
-    res.writeHead(403); return res.end('Forbidden');
-  }
+  // ── Serve static ──────────────────────────────────────────
+  let p = pathname === '/' ? '/index.html' : pathname;
+  const full = path.normalize(path.join(__dirname,'public',p));
+  const pub  = path.normalize(path.join(__dirname,'public'));
+  if (!full.startsWith(pub)) { res.writeHead(403); return res.end('Forbidden'); }
 
   fs.stat(full, (err, stat) => {
-    if (err || !stat.isFile()) {
-      res.writeHead(404); return res.end('Not found');
-    }
+    if (err || !stat.isFile()) { res.writeHead(404); return res.end('Not found'); }
     const ext = path.extname(full).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    res.writeHead(200,{'Content-Type': MIME[ext]||'application/octet-stream'});
     fs.createReadStream(full).pipe(res);
   });
 });
 
+server.on('upgrade', (req, socket) => upgradeWS(req, socket));
+
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n>>> NetCall India running → http://localhost:${PORT}`);
-  console.log(`>>> Configured: ${!!(PLIVO_AUTH_ID && PLIVO_AUTH_TOKEN && PLIVO_NUMBER) ? '✓ YES' : '✗ Set env vars in Render dashboard'}\n`);
+  console.log(`\n>>> NetCall India v4 → http://localhost:${PORT}`);
+  console.log('>>> Zero cost. Zero third-party services. Pure Node.js.\n');
 });
