@@ -1,219 +1,265 @@
-// server.js — NetCall Signaling Server
-// Pure Node.js, zero dependencies.
-// RFC-6455 WebSocket from scratch using built-in 'crypto' module.
-// Handles: user registration, call routing, ICE/SDP signaling relay.
+// server.js — NetCall India Backend
+// Generates Plivo browser tokens + handles outbound calls
+// Deploy on Render (free) — no Asterisk, no VPS needed
 
 const http = require('http');
 const fs   = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const PORT = process.env.PORT || 3000;
+// ── Load .env ──────────────────────────────────────────────────
+function loadEnv() {
+  const p = path.join(__dirname, '.env');
+  if (!fs.existsSync(p)) return;
+  fs.readFileSync(p, 'utf-8').split('\n').forEach(line => {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) return;
+    const eq = t.indexOf('=');
+    if (eq < 0) return;
+    const k = t.slice(0, eq).trim();
+    const v = t.slice(eq + 1).trim();
+    if (!process.env[k]) process.env[k] = v;
+  });
+}
+loadEnv();
 
-// ─── State ────────────────────────────────────────────────────────────────────
-// callId (6-digit string) → { ws, callId, busy: bool }
-const users = new Map();
+const PLIVO_AUTH_ID    = process.env.PLIVO_AUTH_ID    || '';
+const PLIVO_AUTH_TOKEN = process.env.PLIVO_AUTH_TOKEN || '';
+const PLIVO_NUMBER     = process.env.PLIVO_NUMBER     || '';
+const SPOOF_CALLERID   = process.env.SPOOF_CALLERID   || PLIVO_NUMBER;
+const PORT             = process.env.PORT             || 3000;
 
-// ─── Static File Server ───────────────────────────────────────────────────────
+// ── MIME types ─────────────────────────────────────────────────
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css':  'text/css; charset=utf-8',
   '.js':   'application/javascript; charset=utf-8',
-  '.ico':  'image/x-icon',
-  '.png':  'image/png',
-  '.svg':  'image/svg+xml',
+  '.json': 'application/json',
 };
 
-const httpServer = http.createServer((req, res) => {
-  let urlPath = new URL(req.url, `http://localhost`).pathname;
-  if (urlPath === '/') urlPath = '/index.html';
+// ── Helpers ────────────────────────────────────────────────────
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try { resolve(JSON.parse(body || '{}')); }
+      catch { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
 
-  const filePath = path.normalize(path.join(__dirname, 'public', urlPath));
-  const pubRoot  = path.normalize(path.join(__dirname, 'public'));
+function sendJSON(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(body);
+}
 
-  if (!filePath.startsWith(pubRoot)) {
-    res.writeHead(403); res.end(); return;
+// ── Plivo JWT token for browser SDK ───────────────────────────
+// Plivo Access Token spec:
+// Header: { alg: "HS256", typ: "JWT" }
+// Payload: { jti, iss, sub, nbf, exp, grants: { voice: { ... } } }
+function base64url(buf) {
+  return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function generatePlivoToken(username) {
+  if (!PLIVO_AUTH_ID || !PLIVO_AUTH_TOKEN) {
+    return null;
+  }
+  const header  = base64url(Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const now     = Math.floor(Date.now() / 1000);
+  const payload = base64url(Buffer.from(JSON.stringify({
+    jti:    `${PLIVO_AUTH_ID}-${Date.now()}`,
+    iss:    PLIVO_AUTH_ID,
+    sub:    username,
+    nbf:    now,
+    exp:    now + 3600,
+    grants: {
+      voice: {
+        outgoing_allow: true,
+        app: null,
+      }
+    }
+  })));
+
+  const sig = base64url(
+    crypto.createHmac('sha256', PLIVO_AUTH_TOKEN)
+          .update(`${header}.${payload}`)
+          .digest()
+  );
+
+  return `${header}.${payload}.${sig}`;
+}
+
+// ── Plivo outbound call via REST API ──────────────────────────
+async function plivoCall(to, from) {
+  const url = `https://api.plivo.com/v1/Account/${PLIVO_AUTH_ID}/Call/`;
+  const body = JSON.stringify({
+    to:         `+91${to}`,
+    from:       from || PLIVO_NUMBER,
+    answer_url: `https://netcall-g883.onrender.com/api/twiml`,
+    answer_method: 'GET',
+    caller_name: '',
+  });
+
+  const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
+
+  return new Promise((resolve, reject) => {
+    const { request } = require('https');
+    const u = new URL(url);
+    const req = request({
+      hostname: u.hostname,
+      path:     u.pathname,
+      method:   'POST',
+      headers:  {
+        'Authorization': `Basic ${auth}`,
+        'Content-Type':  'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      }
+    }, res => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode, data: JSON.parse(data) }); }
+        catch { resolve({ status: res.statusCode, data }); }
+      });
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+// ── HTTP Server ────────────────────────────────────────────────
+const server = http.createServer(async (req, res) => {
+  const url    = new URL(req.url, `http://localhost`);
+  const method = req.method.toUpperCase();
+
+  // CORS preflight
+  if (method === 'OPTIONS') {
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' });
+    return res.end();
   }
 
-  fs.stat(filePath, (err, stat) => {
-    if (err || !stat.isFile()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not found');
-      return;
+  // ── API: Get browser token ─────────────────────────────────
+  if (url.pathname === '/api/token' && method === 'GET') {
+    const username = 'caller_' + crypto.randomBytes(4).toString('hex');
+    const token    = generatePlivoToken(username);
+    if (!token) {
+      return sendJSON(res, 503, { error: 'Plivo credentials not configured' });
     }
-    const ext = path.extname(filePath).toLowerCase();
+    return sendJSON(res, 200, { token, username });
+  }
+
+  // ── API: Make outbound call ────────────────────────────────
+  if (url.pathname === '/api/call' && method === 'POST') {
+    const body = await readBody(req);
+    const to   = (body.to || '').replace(/\D/g, '');
+
+    if (!/^[6-9]\d{9}$/.test(to)) {
+      return sendJSON(res, 400, { error: 'Invalid Indian mobile number' });
+    }
+
+    // Use SPOOF_CALLERID if set, else Plivo number
+    const from = SPOOF_CALLERID || PLIVO_NUMBER;
+
+    try {
+      const result = await plivoCall(to, from);
+      return sendJSON(res, result.status === 201 ? 200 : result.status, result.data);
+    } catch (err) {
+      return sendJSON(res, 500, { error: err.message });
+    }
+  }
+
+  // ── API: Call status ───────────────────────────────────────
+  if (url.pathname.startsWith('/api/status/') && method === 'GET') {
+    const uuid = url.pathname.split('/').pop();
+    const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
+    const { request } = require('https');
+
+    return new Promise((resolve) => {
+      const r = request({
+        hostname: 'api.plivo.com',
+        path:     `/v1/Account/${PLIVO_AUTH_ID}/Call/${uuid}/`,
+        method:   'GET',
+        headers:  { 'Authorization': `Basic ${auth}` }
+      }, apiRes => {
+        let data = '';
+        apiRes.on('data', c => data += c);
+        apiRes.on('end', () => {
+          try { sendJSON(res, apiRes.statusCode, JSON.parse(data)); }
+          catch { sendJSON(res, 500, { error: 'parse error' }); }
+          resolve();
+        });
+      });
+      r.on('error', () => { sendJSON(res, 500, { error: 'API unreachable' }); resolve(); });
+      r.end();
+    });
+  }
+
+  // ── API: Hangup ────────────────────────────────────────────
+  if (url.pathname.startsWith('/api/hangup/') && method === 'POST') {
+    const uuid = url.pathname.split('/').pop();
+    const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
+    const { request } = require('https');
+
+    return new Promise((resolve) => {
+      const r = request({
+        hostname: 'api.plivo.com',
+        path:     `/v1/Account/${PLIVO_AUTH_ID}/Call/${uuid}/`,
+        method:   'DELETE',
+        headers:  { 'Authorization': `Basic ${auth}` }
+      }, apiRes => {
+        sendJSON(res, 200, { ok: true, status: apiRes.statusCode });
+        resolve();
+      });
+      r.on('error', () => { sendJSON(res, 500, { error: 'API unreachable' }); resolve(); });
+      r.end();
+    });
+  }
+
+  // ── TwiML-style XML for Plivo answer_url ──────────────────
+  if (url.pathname === '/api/twiml' && method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/xml' });
+    return res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Speak language="en-IN">Connecting your call.</Speak>
+</Response>`);
+  }
+
+  // ── Health check ──────────────────────────────────────────
+  if (url.pathname === '/api/health') {
+    return sendJSON(res, 200, {
+      status: 'ok',
+      configured: !!(PLIVO_AUTH_ID && PLIVO_AUTH_TOKEN && PLIVO_NUMBER)
+    });
+  }
+
+  // ── Static files ──────────────────────────────────────────
+  let filePath = url.pathname === '/' ? '/index.html' : url.pathname;
+  const full   = path.normalize(path.join(__dirname, 'public', filePath));
+  const pub    = path.normalize(path.join(__dirname, 'public'));
+
+  if (!full.startsWith(pub)) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
+
+  fs.stat(full, (err, stat) => {
+    if (err || !stat.isFile()) {
+      res.writeHead(404); return res.end('Not found');
+    }
+    const ext = path.extname(full).toLowerCase();
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-    fs.createReadStream(filePath).pipe(res);
+    fs.createReadStream(full).pipe(res);
   });
 });
 
-// ─── WebSocket Server (RFC 6455 — no dependencies) ───────────────────────────
-const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-
-function upgradeToWS(req, socket) {
-  const key = req.headers['sec-websocket-key'];
-  if (!key) { socket.destroy(); return; }
-
-  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
-  socket.write([
-    'HTTP/1.1 101 Switching Protocols',
-    'Upgrade: websocket',
-    'Connection: Upgrade',
-    `Sec-WebSocket-Accept: ${accept}`,
-    '\r\n'
-  ].join('\r\n'));
-
-  const peer = { socket, callId: null, busy: false, readyState: 1 };
-
-  peer.send = (obj) => {
-    if (peer.readyState !== 1 || socket.destroyed) return;
-    const buf = Buffer.from(JSON.stringify(obj));
-    const len = buf.length;
-    let header;
-    if (len < 126) {
-      header = Buffer.from([0x81, len]);
-    } else if (len < 65536) {
-      header = Buffer.alloc(4);
-      header[0] = 0x81; header[1] = 126;
-      header.writeUInt16BE(len, 2);
-    } else {
-      header = Buffer.alloc(10);
-      header[0] = 0x81; header[1] = 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-    }
-    try { socket.write(Buffer.concat([header, buf])); } catch (_) {}
-  };
-
-  let buf = Buffer.alloc(0);
-
-  socket.on('data', chunk => {
-    buf = Buffer.concat([buf, chunk]);
-
-    while (buf.length >= 2) {
-      const opcode = buf[0] & 0x0f;
-      if (opcode === 0x8) { peer.readyState = 3; socket.end(); return; }
-
-      const masked   = !!(buf[1] & 0x80);
-      let pLen       = buf[1] & 0x7f;
-      let offset     = 2;
-
-      if (pLen === 126) {
-        if (buf.length < 4) return;
-        pLen = buf.readUInt16BE(2); offset = 4;
-      } else if (pLen === 127) {
-        if (buf.length < 10) return;
-        pLen = Number(buf.readBigUInt64BE(2)); offset = 10;
-      }
-
-      const maskBytes = masked ? 4 : 0;
-      if (buf.length < offset + maskBytes + pLen) return;
-
-      const mask = masked ? buf.slice(offset, offset + 4) : null;
-      offset += maskBytes;
-
-      const payload = buf.slice(offset, offset + pLen);
-      if (masked && mask) for (let i = 0; i < pLen; i++) payload[i] ^= mask[i % 4];
-
-      buf = buf.slice(offset + pLen);
-      if (opcode === 0x1) handleMessage(peer, payload.toString());
-    }
-  });
-
-  socket.on('close', ()  => handleDisconnect(peer));
-  socket.on('error', ()  => { peer.readyState = 3; handleDisconnect(peer); });
-}
-
-httpServer.on('upgrade', (req, socket, head) => upgradeToWS(req, socket));
-
-// ─── Message Handler ──────────────────────────────────────────────────────────
-function handleMessage(peer, raw) {
-  let msg;
-  try { msg = JSON.parse(raw); } catch { return; }
-
-  switch (msg.type) {
-
-    // Client claims a 6-digit Call ID
-    case 'register': {
-      const id = String(msg.callId).trim();
-      if (!id || !/^\d{6}$/.test(id)) {
-        peer.send({ type: 'error', msg: 'Invalid Call ID format. Must be 6 digits.' });
-        return;
-      }
-      if (users.has(id)) {
-        peer.send({ type: 'taken', msg: 'ID already in use. Try another.' });
-        return;
-      }
-      peer.callId = id;
-      users.set(id, peer);
-      peer.send({ type: 'registered', callId: id, online: users.size });
-      console.log(`[+] ${id} online (total: ${users.size})`);
-      break;
-    }
-
-    // Caller initiates a call to a target ID
-    case 'call': {
-      const target = users.get(String(msg.to));
-      if (!target) {
-        peer.send({ type: 'call-error', msg: `${msg.to} is offline or doesn't exist.` });
-        return;
-      }
-      if (target.busy || peer.busy) {
-        peer.send({ type: 'call-error', msg: 'Line is busy.' });
-        return;
-      }
-      target.send({ type: 'incoming-call', from: peer.callId });
-      peer.send({ type: 'call-ringing', to: msg.to });
-      break;
-    }
-
-    // Target accepts the call → trigger WebRTC handshake
-    case 'accept': {
-      const caller = users.get(String(msg.to));
-      if (!caller) return;
-      caller.busy = true;
-      peer.busy   = true;
-      caller.send({ type: 'call-accepted', from: peer.callId });
-      peer.send({ type: 'call-accepted', from: msg.to });
-      break;
-    }
-
-    // Target rejects
-    case 'reject': {
-      const caller = users.get(String(msg.to));
-      if (!caller) return;
-      caller.send({ type: 'call-rejected', from: peer.callId });
-      break;
-    }
-
-    // WebRTC signal relay (SDP offer/answer, ICE candidates)
-    case 'signal': {
-      const target = users.get(String(msg.to));
-      if (target) target.send({ type: 'signal', from: peer.callId, signal: msg.signal });
-      break;
-    }
-
-    // Hang up
-    case 'hangup': {
-      const other = users.get(String(msg.to));
-      if (other) {
-        other.busy = false;
-        other.send({ type: 'hangup', from: peer.callId });
-      }
-      peer.busy = false;
-      break;
-    }
-  }
-}
-
-function handleDisconnect(peer) {
-  if (peer.callId) {
-    users.delete(peer.callId);
-    console.log(`[-] ${peer.callId} offline (total: ${users.size})`);
-  }
-}
-
-// ─── Boot ─────────────────────────────────────────────────────────────────────
-httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n>>> NetCall Server running → http://localhost:${PORT}`);
-  console.log('>>> Zero dependencies. Zero cost. Pure Node.js.\n');
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`\n>>> NetCall India running → http://localhost:${PORT}`);
+  console.log(`>>> Configured: ${!!(PLIVO_AUTH_ID && PLIVO_AUTH_TOKEN && PLIVO_NUMBER) ? '✓ YES' : '✗ Set env vars in Render dashboard'}\n`);
 });

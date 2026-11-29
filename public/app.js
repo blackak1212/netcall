@@ -1,38 +1,16 @@
-// app.js — NetCall India Dialer
-// WebRTC → JsSIP → Asterisk PBX → SIP Trunk → Indian Mobile
-// Caller ID shown to recipient: configured in Asterisk extensions.conf (any number)
+// app.js — NetCall India
+// Uses Plivo Browser SDK for WebRTC voice to Indian mobile numbers
+// Caller ID shown to recipient: set by SPOOF_CALLERID env var on server
 
-// ══════════════════════════════════════════════════════════════
-// CONFIG — set these to match your Asterisk server
-// ══════════════════════════════════════════════════════════════
-const CONFIG = {
-  // Asterisk WebSocket address (WSS for production, WS for local test)
-  // Format: wss://YOUR_SERVER_IP_OR_DOMAIN:8089/ws
-  asteriskWS: window.location.protocol === 'https:'
-    ? `wss://${window.location.hostname}:8089/ws`
-    : `ws://${window.location.hostname}:8088/ws`,
+// Plivo Browser SDK loaded via CDN in index.html
+let plivoClient = null;
+let activeCallUUID = null;
+let isMuted  = false;
+let timerIv  = null;
+let timerSec = 0;
+let pollIv   = null;
 
-  // SIP extension and password (matches sip.conf [1000])
-  sipUser:    '1000',
-  sipPass:    'netcall_secret_change_this',
-  sipDomain:  window.location.hostname,
-
-  // SIP server (same as Asterisk host)
-  sipServer:  window.location.hostname,
-};
-
-// ══════════════════════════════════════════════════════════════
-// State
-// ══════════════════════════════════════════════════════════════
-let ua          = null;   // JsSIP UserAgent
-let session     = null;   // Active call session
-let isMuted     = false;
-let callTimerIv = null;
-let callSecs    = 0;
-
-// ══════════════════════════════════════════════════════════════
-// DOM
-// ══════════════════════════════════════════════════════════════
+// ── DOM ──────────────────────────────────────────────────────────
 const numberInput    = document.getElementById('numberInput');
 const callNumber     = document.getElementById('callNumber');
 const callState      = document.getElementById('callState');
@@ -45,35 +23,24 @@ const idleControls   = document.getElementById('idleControls');
 const activeControls = document.getElementById('activeControls');
 const regDot         = document.getElementById('regStatus');
 const regLabel       = document.getElementById('regLabel');
-const remoteAudio    = document.getElementById('remoteAudio');
 
-// ══════════════════════════════════════════════════════════════
-// Number formatting
-// ══════════════════════════════════════════════════════════════
-function formatIndianDisplay(num) {
+// ── Number helpers ───────────────────────────────────────────────
+function formatDisplay(num) {
   if (!num) return '+91 __ __ __ __ __';
   const d = num.replace(/\D/g, '').slice(0, 10);
-  const parts = [];
-  if (d.length > 0) parts.push(d.slice(0, 5));
-  if (d.length > 5) parts.push(d.slice(5, 10));
-  return '+91 ' + parts.join(' ');
+  return '+91 ' + (d.slice(0, 5) + (d.length > 5 ? ' ' + d.slice(5) : ''));
 }
 
-function validateIndianNumber(num) {
+function isValidIndian(num) {
   const d = num.replace(/\D/g, '');
-  if (d.length !== 10) return null;
-  if (!/^[6-9]/.test(d)) return null; // Indian mobiles start 6-9
-  return d;
+  return /^[6-9]\d{9}$/.test(d) ? d : null;
 }
 
-// ══════════════════════════════════════════════════════════════
-// Dialpad
-// ══════════════════════════════════════════════════════════════
+// ── Dialpad ──────────────────────────────────────────────────────
 document.querySelectorAll('.dkey').forEach(k => {
   k.addEventListener('click', () => {
-    const digit = k.dataset.n;
-    if (/\d/.test(digit) && numberInput.value.length < 10) {
-      numberInput.value += digit;
+    if (/\d/.test(k.dataset.n) && numberInput.value.length < 10) {
+      numberInput.value += k.dataset.n;
       updateDisplay();
     }
   });
@@ -85,10 +52,10 @@ backspaceBtn.addEventListener('click', () => {
 });
 
 let bkHold;
-backspaceBtn.addEventListener('mousedown',  () => { bkHold = setTimeout(() => { numberInput.value = ''; updateDisplay(); }, 600); });
-backspaceBtn.addEventListener('mouseup',    () => clearTimeout(bkHold));
-backspaceBtn.addEventListener('touchstart', (e) => { e.preventDefault(); bkHold = setTimeout(() => { numberInput.value = ''; updateDisplay(); }, 600); });
-backspaceBtn.addEventListener('touchend',   () => clearTimeout(bkHold));
+backspaceBtn.addEventListener('mousedown', () => {
+  bkHold = setTimeout(() => { numberInput.value = ''; updateDisplay(); }, 600);
+});
+backspaceBtn.addEventListener('mouseup', () => clearTimeout(bkHold));
 
 numberInput.addEventListener('input', () => {
   numberInput.value = numberInput.value.replace(/\D/g, '').slice(0, 10);
@@ -96,167 +63,180 @@ numberInput.addEventListener('input', () => {
 });
 
 function updateDisplay() {
-  callNumber.innerText = formatIndianDisplay(numberInput.value);
+  callNumber.innerText = formatDisplay(numberInput.value);
 }
 
-// ══════════════════════════════════════════════════════════════
-// JsSIP — WebRTC SIP Client
-// ══════════════════════════════════════════════════════════════
-function initSIP() {
-  JsSIP.debug.disable('JsSIP:*');
+// ── Init Plivo SDK ───────────────────────────────────────────────
+async function initPlivo() {
+  setReg('offline', 'Connecting to server...');
 
-  const socket = new JsSIP.WebSocketInterface(CONFIG.asteriskWS);
+  try {
+    const res  = await fetch('/api/health');
+    const data = await res.json();
 
-  ua = new JsSIP.UA({
-    sockets:            [socket],
-    uri:                `sip:${CONFIG.sipUser}@${CONFIG.sipDomain}`,
-    password:           CONFIG.sipPass,
-    registrar_server:   `sip:${CONFIG.sipServer}`,
-    contact_uri:        `sip:${CONFIG.sipUser}@${CONFIG.sipDomain};transport=ws`,
-    authorization_user: CONFIG.sipUser,
-    session_timers:     false,
-    register:           true,
-  });
+    if (!data.configured) {
+      setReg('error', 'Server needs Plivo credentials');
+      return;
+    }
+  } catch (e) {
+    setReg('error', 'Server unreachable');
+    return;
+  }
 
-  ua.on('registered', () => {
-    setRegStatus('online', '✓ Ready to call');
-  });
+  // Plivo browser SDK requires a token from server
+  try {
+    const r   = await fetch('/api/token');
+    const tok = await r.json();
 
-  ua.on('unregistered', () => {
-    setRegStatus('offline', 'Disconnected');
-  });
+    if (!tok.token) {
+      setReg('error', 'Token error — check server config');
+      return;
+    }
 
-  ua.on('registrationFailed', (e) => {
-    setRegStatus('error', 'Auth failed — check config');
-    console.error('SIP registration failed:', e.cause);
-  });
+    // Initialize Plivo Phone object
+    plivoClient = new Plivo.Phone();
+    plivoClient.setRingTone(false);
+    plivoClient.setRingToneBack(false);
 
-  ua.on('connected', () => {
-    setRegStatus('offline', 'Registering...');
-  });
+    plivoClient.on('onLogin', () => {
+      setReg('online', '✓ Ready — Enter Indian Number');
+    });
 
-  ua.on('disconnected', () => {
-    setRegStatus('error', 'Server unreachable');
-  });
+    plivoClient.on('onLoginFailed', () => {
+      setReg('error', 'Auth failed');
+    });
 
-  ua.start();
+    plivoClient.on('onCallRemoteRinging', () => {
+      setStatus('Ringing... 📳', 'ringing');
+    });
+
+    plivoClient.on('onCallAnswered', () => {
+      setStatus('Connected', 'connected');
+      callTimer.style.display = 'block';
+      startTimer();
+    });
+
+    plivoClient.on('onCallTerminated', () => {
+      setStatus('Call Ended', '');
+      endCallUI();
+    });
+
+    plivoClient.on('onCallFailed', (cause) => {
+      const msg = {
+        'BUSY':          '🔴 Busy',
+        'REJECTED':      'Call Rejected',
+        'NO_ANSWER':     'No Answer',
+        'USER_DENIED_MEDIA_ACCESS': 'Mic Permission Denied',
+      }[cause] || 'Call Failed';
+      setStatus(msg, 'error');
+      endCallUI();
+    });
+
+    plivoClient.login(tok.username, tok.token);
+
+  } catch (err) {
+    setReg('error', 'Init failed: ' + err.message);
+  }
 }
 
-function setRegStatus(type, text) {
-  regDot.className = 'reg-dot ' + type;
-  regLabel.innerText = text;
-}
-
-// ══════════════════════════════════════════════════════════════
-// CALL
-// ══════════════════════════════════════════════════════════════
-btnCall.addEventListener('click', () => {
-  const raw   = numberInput.value.trim();
-  const valid = validateIndianNumber(raw);
-
+// ── CALL ─────────────────────────────────────────────────────────
+btnCall.addEventListener('click', async () => {
+  const valid = isValidIndian(numberInput.value);
   if (!valid) {
-    setCallState('Enter a valid 10-digit Indian mobile number', 'error');
+    setStatus('Enter valid 10-digit Indian number', 'error');
     return;
   }
 
-  if (!ua || !ua.isRegistered()) {
-    setCallState('Not connected to server', 'error');
+  if (!plivoClient) {
+    setStatus('Not connected — reload page', 'error');
     return;
   }
 
-  placeCall(valid);
+  setUI('active');
+  setStatus('Initiating call...', 'ringing');
+
+  try {
+    // POST to our server which calls Plivo REST API
+    // Server applies SPOOF_CALLERID from env variable
+    const res  = await fetch('/api/call', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ to: valid }),
+    });
+    const data = await res.json();
+
+    if (!res.ok) {
+      setStatus('❌ ' + (data.error || 'Call failed'), 'error');
+      endCallUI();
+      return;
+    }
+
+    activeCallUUID = data.request_uuid || data.call_uuid || null;
+    setStatus('Ringing... 📳', 'ringing');
+
+    // Poll status every 2s
+    if (activeCallUUID) {
+      pollIv = setInterval(() => pollCallStatus(activeCallUUID), 2000);
+    }
+
+  } catch (err) {
+    setStatus('❌ ' + err.message, 'error');
+    endCallUI();
+  }
 });
 
-function placeCall(number) {
-  // Dial as 91XXXXXXXXXX — Asterisk extensions.conf handles both formats
-  const target = `sip:91${number}@${CONFIG.sipServer}`;
+async function pollCallStatus(uuid) {
+  try {
+    const res  = await fetch(`/api/status/${uuid}`);
+    const data = await res.json();
+    const st   = data.call_state || data.status || '';
 
-  const options = {
-    mediaConstraints: { audio: true, video: false },
-    pcConfig: {
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' }
-      ]
-    },
-    sessionTimersExpires: 120,
-    extraHeaders: [
-      `X-Custom-Header: netcall`
-    ]
-  };
-
-  session = ua.call(target, options);
-  bindSessionEvents(session);
-  setUI('calling');
-  setCallState('Calling...', 'ringing');
+    if (st === 'ANSWER') {
+      clearInterval(pollIv);
+      setStatus('Connected', 'connected');
+      callTimer.style.display = 'block';
+      startTimer();
+    } else if (['HANGUP', 'FAILED', 'BUSY', 'NO_ANSWER'].includes(st)) {
+      clearInterval(pollIv);
+      setStatus(st === 'HANGUP' ? 'Call Ended' : st, '');
+      endCallUI();
+    }
+  } catch (_) {}
 }
 
-// ══════════════════════════════════════════════════════════════
-// Session Events
-// ══════════════════════════════════════════════════════════════
-function bindSessionEvents(s) {
-  s.on('progress', () => {
-    setCallState('Ringing... 📳', 'ringing');
-  });
-
-  s.on('accepted', () => {
-    setCallState('Connected', 'connected');
-    callTimer.style.display = 'block';
-    startTimer();
-    // Attach remote audio
-    const pc = s.connection;
-    pc.ontrack = (evt) => {
-      remoteAudio.srcObject = evt.streams[0];
-    };
-  });
-
-  s.on('failed', (e) => {
-    const reason = e.cause || 'Call failed';
-    const labels = {
-      'Busy':          '🔴 Busy',
-      'Rejected':      'Call Rejected',
-      'No Answer':     'No Answer',
-      'Unavailable':   'Unavailable',
-      'Not Found':     'Number Not Found',
-      'Request Timeout': 'Timeout',
-    };
-    setCallState(labels[reason] || reason, 'error');
-    endCallUI();
-  });
-
-  s.on('ended', () => {
-    setCallState('Call Ended', '');
-    endCallUI();
-  });
-}
-
-// ══════════════════════════════════════════════════════════════
-// HANGUP
-// ══════════════════════════════════════════════════════════════
-btnHangup.addEventListener('click', () => {
-  if (session) {
-    try { session.terminate(); } catch (_) {}
-    session = null;
+// ── HANGUP ───────────────────────────────────────────────────────
+btnHangup.addEventListener('click', async () => {
+  if (activeCallUUID) {
+    fetch(`/api/hangup/${activeCallUUID}`, { method: 'POST' }).catch(() => {});
+  }
+  if (plivoClient) {
+    try { plivoClient.hangup(); } catch (_) {}
   }
   endCallUI();
 });
 
-// ══════════════════════════════════════════════════════════════
-// MUTE
-// ══════════════════════════════════════════════════════════════
+// ── MUTE ─────────────────────────────────────────────────────────
 btnMute.addEventListener('click', () => {
-  if (!session) return;
+  if (!plivoClient) return;
   isMuted = !isMuted;
-  isMuted ? session.mute() : session.unmute();
+  isMuted ? plivoClient.mute() : plivoClient.unmute();
   btnMute.innerText = isMuted ? '🔇' : '🎤';
   btnMute.classList.toggle('muted', isMuted);
 });
 
-// ══════════════════════════════════════════════════════════════
-// UI State Helpers
-// ══════════════════════════════════════════════════════════════
+// ── UI helpers ───────────────────────────────────────────────────
+function setReg(type, text) {
+  regDot.className = 'reg-dot ' + type;
+  regLabel.innerText = text;
+}
+
+function setStatus(text, cls) {
+  callState.innerText = text;
+  callState.className = 'call-state ' + (cls || '');
+}
+
 function setUI(state) {
-  if (state === 'calling') {
+  if (state === 'active') {
     idleControls.classList.add('hidden');
     activeControls.classList.remove('hidden');
     btnCall.disabled = true;
@@ -268,42 +248,32 @@ function setUI(state) {
 }
 
 function endCallUI() {
+  clearInterval(pollIv);
   stopTimer();
   callTimer.style.display = 'none';
   isMuted = false;
   btnMute.innerText = '🎤';
   btnMute.classList.remove('muted');
+  activeCallUUID = null;
   setUI('idle');
-  remoteAudio.srcObject = null;
 }
 
-function setCallState(text, cls) {
-  callState.innerText = text;
-  callState.className = 'call-state ' + (cls || '');
-}
-
-// ══════════════════════════════════════════════════════════════
-// Timer
-// ══════════════════════════════════════════════════════════════
 function startTimer() {
   stopTimer();
-  callSecs = 0;
-  callTimerIv = setInterval(() => {
-    callSecs++;
-    const m = String(Math.floor(callSecs / 60)).padStart(2, '0');
-    const s = String(callSecs % 60).padStart(2, '0');
+  timerSec = 0;
+  timerIv  = setInterval(() => {
+    timerSec++;
+    const m = String(Math.floor(timerSec / 60)).padStart(2, '0');
+    const s = String(timerSec % 60).padStart(2, '0');
     callTimer.innerText = `${m}:${s}`;
   }, 1000);
 }
 
 function stopTimer() {
-  clearInterval(callTimerIv);
-  callTimerIv = null;
+  clearInterval(timerIv);
+  timerIv = null;
 }
 
-// ══════════════════════════════════════════════════════════════
-// Boot
-// ══════════════════════════════════════════════════════════════
+// ── Boot ─────────────────────────────────────────────────────────
 updateDisplay();
-setRegStatus('offline', 'Connecting...');
-initSIP();
+initPlivo();
