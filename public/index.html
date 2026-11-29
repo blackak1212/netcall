@@ -21,15 +21,20 @@
     <div class="call-timer" id="callTimer" style="display:none">00:00</div>
   </div>
 
-  <!-- SMS link box — shown when SMS fails (share manually) -->
+  <!-- Link share box -->
   <div class="link-box hidden" id="linkBox">
-    <div class="link-label">📋 Share this link with them to answer the call:</div>
+    <div class="link-label">📋 Share this link so they can answer:</div>
     <div class="link-url" id="linkUrl"></div>
-    <button class="copy-btn" id="copyBtn">Copy Link</button>
+    <div class="link-buttons">
+      <button class="copy-btn" id="copyBtn">Copy</button>
+      <a class="wa-btn" id="whatsappBtn" href="#" target="_blank">📲 WhatsApp</a>
+      <button class="test-btn" id="testBtn">🧪 Test (open answer)</button>
+    </div>
   </div>
 
   <div class="input-row">
-    <input type="tel" id="numberInput" placeholder="98765 43210" maxlength="10" inputmode="numeric" autocomplete="off" />
+    <input type="tel" id="numberInput" placeholder="98765 43210"
+           maxlength="10" inputmode="numeric" autocomplete="off" />
     <button class="backspace-btn" id="backspaceBtn">⌫</button>
   </div>
 
@@ -59,7 +64,6 @@
   </div>
 
 </div>
-
 <audio id="remoteAudio" autoplay playsinline></audio>
 <script src="app.js"></script>
 </body>

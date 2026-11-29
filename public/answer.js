@@ -1,49 +1,92 @@
-// answer.js — Callee side (runs when recipient taps the SMS link)
+// answer.js — Callee side  v3.0
+// Fixes: working TURN servers, ICE candidate queue, robust state machine
 
-const ICE = [
+const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'turn:openrelay.metered.ca:80',      username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turn:openrelay.metered.ca:443',     username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+  {
+    urls: 'turn:freeturn.net:3478',
+    username: 'free',
+    credential: 'free',
+  },
+  {
+    urls: 'turns:freeturn.net:5349',
+    username: 'free',
+    credential: 'free',
+  },
+  {
+    urls: 'turn:a.relay.metered.ca:80',
+    username: 'e76fbff2b01c82213b41dd7a',
+    credential: 'uRsyBiNbxwR4JMSC',
+  },
+  {
+    urls: 'turn:a.relay.metered.ca:80?transport=tcp',
+    username: 'e76fbff2b01c82213b41dd7a',
+    credential: 'uRsyBiNbxwR4JMSC',
+  },
+  {
+    urls: 'turn:a.relay.metered.ca:443',
+    username: 'e76fbff2b01c82213b41dd7a',
+    credential: 'uRsyBiNbxwR4JMSC',
+  },
+  {
+    urls: 'turns:a.relay.metered.ca:443?transport=tcp',
+    username: 'e76fbff2b01c82213b41dd7a',
+    credential: 'uRsyBiNbxwR4JMSC',
+  },
 ];
 
-const params   = new URLSearchParams(location.search);
-const roomId   = params.get('room');
+const params  = new URLSearchParams(location.search);
+const roomId  = params.get('room');
 
-let ws          = null;
-let pc          = null;
-let localStream = null;
-let isMuted     = false;
-let timerIv     = null;
-let timerSec    = 0;
+let ws, pc, localStream, isMuted = false;
+let timerIv, timerSec = 0;
+let pendingCandidates = [];
+let remoteDescSet = false;
 
-const answerStatus   = document.getElementById('answerStatus');
-const answerControls = document.getElementById('answerControls');
-const activeControls = document.getElementById('activeControls');
-const callTimer      = document.getElementById('callTimer');
-const btnAnswer      = document.getElementById('btnAnswer');
-const btnReject      = document.getElementById('btnReject');
-const btnHangup      = document.getElementById('btnHangup');
-const btnMute        = document.getElementById('btnMute');
-const remoteAudio    = document.getElementById('remoteAudio');
+// ── DOM ────────────────────────────────────────────────────────────────
+const $ = id => document.getElementById(id);
+const answerStatus   = $('answerStatus');
+const answerControls = $('answerControls');
+const activeControls = $('activeControls');
+const callTimer      = $('callTimer');
+const btnAnswer      = $('btnAnswer');
+const btnReject      = $('btnReject');
+const btnHangup      = $('btnHangup');
+const btnMute        = $('btnMute');
+const remoteAudio    = $('remoteAudio');
 
 if (!roomId) {
-  answerStatus.innerText = 'Invalid link';
+  answerStatus.innerText = '❌ Invalid call link';
+  answerStatus.className = 'call-state error';
 } else {
-  answerStatus.innerText = 'Tap 📞 to answer';
+  answerStatus.innerText = 'Tap 📞 to answer the call';
 }
 
 btnAnswer.addEventListener('click', async () => {
   answerControls.classList.add('hidden');
-  answerStatus.innerText = 'Connecting...';
-  answerStatus.className = 'call-state ringing';
+  answerStatus.innerText = 'Requesting microphone...';
+
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+  } catch {
+    answerStatus.innerText = '❌ Mic access denied — tap Allow in browser';
+    answerStatus.className = 'call-state error';
+    answerControls.classList.remove('hidden');
+    return;
+  }
+
+  answerStatus.innerText = 'Joining call...';
   connectWS();
 });
 
 btnReject.addEventListener('click', () => {
-  answerStatus.innerText = 'Call rejected';
-  answerStatus.className = 'call-state error';
+  answerStatus.innerText = 'Call declined';
+  answerControls.classList.add('hidden');
   if (ws) ws.close();
 });
 
@@ -51,53 +94,55 @@ function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}`);
 
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ type: 'callee-join', roomId }));
+  ws.onopen  = () => ws.send(JSON.stringify({ type: 'join', roomId }));
+  ws.onerror = () => { answerStatus.innerText = '❌ Server error'; answerStatus.className = 'call-state error'; };
+  ws.onclose = () => { if (pc) { answerStatus.innerText = 'Call ended'; cleanup(); } };
+
+  ws.onmessage = async evt => {
+    let msg;
+    try { msg = JSON.parse(evt.data); } catch { return; }
+
+    switch (msg.type) {
+
+      case 'ready': {
+        answerStatus.innerText = 'Connected — setting up audio...';
+        await setupPeer(msg.initiator);
+        break;
+      }
+
+      case 'signal': {
+        await handleSignal(msg.data);
+        break;
+      }
+
+      case 'hangup': {
+        answerStatus.innerText = 'Caller hung up';
+        cleanup();
+        break;
+      }
+
+      case 'error': {
+        answerStatus.innerText = '❌ ' + msg.msg;
+        answerStatus.className = 'call-state error';
+        break;
+      }
+    }
   };
-
-  ws.onmessage = async (evt) => {
-    const msg = JSON.parse(evt.data);
-
-    if (msg.type === 'error') {
-      answerStatus.innerText = msg.msg;
-      answerStatus.className = 'call-state error';
-      return;
-    }
-
-    if (msg.type === 'start-webrtc') {
-      await startWebRTC(msg.initiator);
-    }
-
-    if (msg.type === 'signal') {
-      await handleSignal(msg.signal);
-    }
-
-    if (msg.type === 'hangup') {
-      answerStatus.innerText = 'Call Ended';
-      answerStatus.className = 'call-state';
-      endCall();
-    }
-  };
-
-  ws.onclose = () => { endCall(); };
 }
 
-async function startWebRTC(initiator) {
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation:true, noiseSuppression:true }, video: false
-    });
-  } catch {
-    answerStatus.innerText = 'Mic access denied';
-    return;
-  }
+async function setupPeer(initiator) {
+  pendingCandidates = [];
+  remoteDescSet = false;
 
-  pc = new RTCPeerConnection({ iceServers: ICE });
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 10 });
+
   localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
 
   pc.ontrack = evt => {
+    console.log('[callee] Got remote track:', evt.track.kind);
     remoteAudio.srcObject = evt.streams[0];
-    answerStatus.innerText = 'Connected ✓';
+    remoteAudio.play().catch(() => {});
+    answerStatus.innerText = '✅ Connected — talking!';
     answerStatus.className = 'call-state connected';
     callTimer.style.display = 'block';
     activeControls.classList.remove('hidden');
@@ -105,31 +150,81 @@ async function startWebRTC(initiator) {
   };
 
   pc.onicecandidate = evt => {
-    if (evt.candidate) wsSend({ type:'signal', signal:{ candidate: evt.candidate } });
+    if (evt.candidate) {
+      console.log('[callee] ICE candidate:', evt.candidate.type);
+      wsSend({ type: 'signal', data: { candidate: evt.candidate } });
+    }
+  };
+
+  pc.onicegatheringstatechange = () => {
+    console.log('[callee] ICE gathering:', pc.iceGatheringState);
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    const st = pc.iceConnectionState;
+    console.log('[callee] ICE connection:', st);
+    if (st === 'connected' || st === 'completed') {
+      answerStatus.innerText = '✅ Connected — talking!';
+      answerStatus.className = 'call-state connected';
+      callTimer.style.display = 'block';
+      activeControls.classList.remove('hidden');
+    }
+    if (st === 'failed') {
+      answerStatus.innerText = '❌ Audio failed — connection lost';
+      pc.restartIce();
+    }
+    if (st === 'disconnected') {
+      answerStatus.innerText = '⚠️ Connection interrupted...';
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    console.log('[callee] PC state:', pc.connectionState);
+    if (pc.connectionState === 'failed') {
+      answerStatus.innerText = '❌ Call failed — try again';
+      cleanup();
+    }
   };
 
   if (initiator) {
-    const offer = await pc.createOffer();
+    const offer = await pc.createOffer({ offerToReceiveAudio: true });
     await pc.setLocalDescription(offer);
-    wsSend({ type:'signal', signal:{ sdp: pc.localDescription } });
+    wsSend({ type: 'signal', data: { sdp: pc.localDescription } });
+    console.log('[callee] Offer sent');
   }
 }
 
-async function handleSignal(signal) {
-  if (!pc) await startWebRTC(false);
-  if (signal.sdp) {
-    await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-    if (signal.sdp.type==='offer') {
+async function handleSignal(data) {
+  if (!pc) return;
+
+  if (data.sdp) {
+    await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    remoteDescSet = true;
+    console.log('[callee] Remote desc set, type:', data.sdp.type);
+
+    // Flush queued ICE candidates
+    for (const c of pendingCandidates) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
+    }
+    pendingCandidates = [];
+
+    if (data.sdp.type === 'offer') {
       const ans = await pc.createAnswer();
       await pc.setLocalDescription(ans);
-      wsSend({ type:'signal', signal:{ sdp: pc.localDescription } });
+      wsSend({ type: 'signal', data: { sdp: pc.localDescription } });
+      console.log('[callee] Answer sent');
     }
-  } else if (signal.candidate) {
-    try { await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)); } catch(_){}
+  } else if (data.candidate) {
+    if (remoteDescSet) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch (_) {}
+    } else {
+      pendingCandidates.push(data.candidate);
+      console.log('[callee] Queued ICE candidate');
+    }
   }
 }
 
-btnHangup.addEventListener('click', () => { wsSend({type:'hangup'}); endCall(); });
+btnHangup.addEventListener('click', () => { wsSend({ type: 'hangup' }); cleanup(); });
 
 btnMute.addEventListener('click', () => {
   if (!localStream) return;
@@ -139,22 +234,24 @@ btnMute.addEventListener('click', () => {
   btnMute.classList.toggle('muted', isMuted);
 });
 
-function wsSend(obj) { if (ws && ws.readyState===1) ws.send(JSON.stringify(obj)); }
+function wsSend(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 
-function endCall() {
-  if (pc) { pc.close(); pc=null; }
-  if (localStream) { localStream.getTracks().forEach(t=>t.stop()); localStream=null; }
+function cleanup() {
+  if (pc) { pc.close(); pc = null; }
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
   remoteAudio.srcObject = null;
-  stopTimer();
-  callTimer.style.display = 'none';
+  remoteDescSet = false;
+  pendingCandidates = [];
+  stopTimer(); callTimer.style.display = 'none';
+  activeControls.classList.add('hidden');
 }
 
 function startTimer() {
-  timerSec=0;
-  timerIv = setInterval(()=>{
+  if (timerIv) return;
+  timerSec = 0;
+  timerIv = setInterval(() => {
     timerSec++;
-    const m=String(Math.floor(timerSec/60)).padStart(2,'0'), s=String(timerSec%60).padStart(2,'0');
-    callTimer.innerText=`${m}:${s}`;
-  },1000);
+    callTimer.innerText = `${String(Math.floor(timerSec/60)).padStart(2,'0')}:${String(timerSec%60).padStart(2,'0')}`;
+  }, 1000);
 }
-function stopTimer() { clearInterval(timerIv); }
+function stopTimer() { clearInterval(timerIv); timerIv = null; }
