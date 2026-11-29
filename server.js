@@ -251,14 +251,37 @@ httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`\n>>> NetCall v5 running → http://localhost:${PORT}`);
   console.log('>>> WebSocket audio relay mode — no WebRTC, no TURN needed\n');
 
-  // Self-ping to keep Render free tier awake
-  const selfUrl = process.env.RENDER_EXTERNAL_URL;
+  // ── Keep-alive: prevent Render free tier from sleeping ────────────────────
+  // Render sleeps after 15 min of no HTTP traffic. We self-ping every 9 min.
+  // RENDER_EXTERNAL_URL is set automatically by Render (e.g. https://netcall-g883.onrender.com)
+  const selfUrl = process.env.RENDER_EXTERNAL_URL
+                  || process.env.PUBLIC_URL
+                  || null;
+
   if (selfUrl) {
-    const proto = selfUrl.startsWith('https') ? require('https') : require('http');
-    setInterval(() => {
-      proto.get(selfUrl, (r) => console.log(`[keep-alive] ${r.statusCode}`))
-           .on('error', (e) => console.log(`[keep-alive] fail: ${e.message}`));
-    }, 14 * 60 * 1000);
-    console.log(`>>> Keep-alive ping → ${selfUrl}`);
+    const pinger = selfUrl.startsWith('https') ? require('https') : require('http');
+
+    function ping() {
+      const req = pinger.get(selfUrl, (res) => {
+        console.log(`[keep-alive] pinged ${selfUrl} → ${res.statusCode}`);
+        res.resume(); // drain response body to free socket
+      });
+      req.on('error', (err) => {
+        console.log(`[keep-alive] ping failed: ${err.message}`);
+      });
+      req.setTimeout(10000, () => {
+        req.destroy();
+        console.log('[keep-alive] ping timed out');
+      });
+    }
+
+    // First ping after 2 minutes to confirm server is up
+    setTimeout(ping, 2 * 60 * 1000);
+    // Then every 9 minutes (safely under Render's 15-min sleep threshold)
+    setInterval(ping, 9 * 60 * 1000);
+
+    console.log(`>>> Keep-alive: self-ping every 9 min → ${selfUrl}`);
+  } else {
+    console.log('>>> Keep-alive: set RENDER_EXTERNAL_URL env var to enable self-ping');
   }
 });

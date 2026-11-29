@@ -10,8 +10,5 @@ services:
       - key: PORT
         value: 10000
       - key: RENDER_EXTERNAL_URL
-        fromService:
-          type: web
-          name: netcall
-          property: host
+        value: https://netcall-g883.onrender.com
     autoDeploy: true
