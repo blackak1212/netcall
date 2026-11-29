@@ -1,98 +1,125 @@
-# NetCall — Free Anonymous Internet Calling
+# NetCall India — Self-Hosted Anonymous PSTN Calling
 
-> **100% Free. Zero SIM. Zero Cost. Self-hosted.**
-> Call anyone who has the app open — using a 6-digit Call ID, like a phone number, but over the internet.
-
-[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?template=https://github.com/blackak1212/netcall)
+> Call any Indian mobile number from your browser. No SIM. No identity exposed. Caller ID = whatever you configure.
 
 ---
 
-## How It Works
+## Architecture
 
 ```
-You (Browser) ──WebSocket──▶ NetCall Server ──WebSocket──▶ Friend (Browser)
-                                    │
-                      (Only for call setup / signaling)
-                                    │
-You (Browser) ════════ WebRTC P2P Audio ════════ Friend (Browser)
-              (Direct encrypted audio — server not involved)
+Your Browser (JsSIP WebRTC)
+        │ WSS (encrypted)
+        ▼
+Asterisk PBX (your server)
+        │ SIP Trunk
+        ▼
+SIP Provider (Plivo/VoIP.ms)
+        │ PSTN last mile
+        ▼
+Indian Mobile (Jio/Airtel/Vi/BSNL)
 ```
 
-1. You open the app → get a **6-digit Call ID** (e.g. `847291`)
-2. Share your ID with the person you want to call
-3. They open the app → enter your ID → call you
-4. Audio streams **peer-to-peer directly** — encrypted, free, no middleman
+**Cost:** Server = FREE (Oracle Always Free) | Calls = ~₹0.35/min | First ~200 min FREE on Plivo trial
 
 ---
 
-## Run Locally (1 command)
+## Step 1 — Get a Free Server (Oracle Cloud Always Free)
+
+1. Sign up at **https://cloud.oracle.com** → Always Free account
+2. Create VM: **Ubuntu 22.04 / AMD shape / 1 OCPU / 1GB RAM** → Free forever
+3. Note your server's **Public IP address**
+4. Open ports in Oracle Security List: `5060/UDP`, `8088-8089/TCP`, `10000-20000/UDP`
+
+---
+
+## Step 2 — Install Asterisk on the Server
+
+SSH into your Oracle VM, then:
 
 ```bash
-node server.js
+git clone https://github.com/blackak1212/netcall.git
+cd netcall
+chmod +x setup.sh
+sudo ./setup.sh YOUR_SERVER_IP
 ```
-Then open `http://localhost:3000`
 
-**Requires:** Node.js v18+ — that's it. Zero npm packages.
+Takes ~5 minutes. Asterisk is fully configured and running after this.
 
 ---
 
-## Deploy Free Online (So Anyone Can Access From Internet)
+## Step 3 — Get a SIP Trunk (Free Trial Minutes)
 
-### Option 1: Railway (Recommended — 1-click)
-1. Fork this repo on GitHub
-2. Go to [railway.app](https://railway.app) → New Project → Deploy from GitHub
-3. Select this repo → Done. Live in 60 seconds.
-4. Railway gives you a free `https://xxxx.railway.app` URL
+**Option A: Plivo** (easiest, $0.90 free credit = ~200 min to India)
+1. Sign up at **https://plivo.com**
+2. Dashboard → Account → Account Auth ID + Auth Token
+3. Edit `/etc/asterisk/sip.conf` on server:
+   ```
+   host=media.plivo.com
+   username=YOUR_AUTH_ID
+   secret=YOUR_AUTH_TOKEN
+   ```
 
-### Option 2: Render
-1. Go to [render.com](https://render.com) → New Web Service
-2. Connect this GitHub repo
-3. Build command: (leave empty)
-4. Start command: `node server.js`
-5. Free tier keeps it alive.
+**Option B: VoIP.ms** (~₹0.3/min India mobile, very cheap)
+1. Sign up at **https://voip.ms**
+2. Sub-accounts → create sub-account
+3. Edit `/etc/asterisk/sip.conf`:
+   ```
+   host=chicago.voip.ms
+   username=YOUR_USERNAME
+   secret=YOUR_PASSWORD
+   ```
 
-### Option 3: Fly.io
-```bash
-npm install -g flyctl
-flyctl auth login
-flyctl launch
-flyctl deploy
-```
+After editing: `sudo asterisk -rx "sip reload"`
 
 ---
 
-## File Structure
+## Step 4 — Set Your Fake Caller ID
+
+Edit `/etc/asterisk/extensions.conf`:
+```
+SPOOF_CALLERID=+91XXXXXXXXXX   ← Put any Indian number here
+```
+Then: `sudo asterisk -rx "dialplan reload"`
+
+The person you call sees this number on their screen. Not your real number.
+
+---
+
+## Step 5 — Update Frontend Config
+
+Edit `public/app.js` line 12:
+```javascript
+asteriskWS: 'wss://YOUR_SERVER_IP:8089/ws'
+```
+
+Push to GitHub → Render auto-deploys.
+
+---
+
+## Usage
+
+1. Open `https://netcall-g883.onrender.com`
+2. App connects to your Asterisk server
+3. Enter any 10-digit Indian mobile number
+4. Hit the green call button
+5. They receive a call showing your configured caller ID
+
+---
+
+## Files
 
 ```
 netcall/
-├── server.js          ← Pure Node.js: HTTP + WebSocket signaling server
-├── package.json       ← Zero dependencies
-├── Procfile           ← Railway/Heroku deploy config
-├── .gitignore
+├── setup.sh              ← One-command Asterisk install
+├── asterisk/
+│   ├── sip.conf          ← SIP peer + trunk config
+│   ├── extensions.conf   ← Dial plan + caller ID spoof
+│   ├── http.conf         ← WebSocket server config
+│   └── rtp.conf          ← Audio port config
+├── server.js             ← Node.js static file server
+├── render.yaml           ← Render free hosting config
 └── public/
-    ├── index.html     ← 4-screen mobile UI (register, dialer, active call, incoming)
-    ├── style.css      ← Dark phone-style UI
-    └── app.js         ← WebRTC engine + call state machine
+    ├── index.html        ← Phone-style dialer UI
+    ├── style.css         ← Dark mobile UI
+    └── app.js            ← JsSIP WebRTC engine
 ```
-
----
-
-## Features
-- 🎲 **Random 6-digit Call IDs** — no phone number, no account
-- 📞 **Full duplex voice** — real-time WebRTC audio with echo cancellation
-- 🔒 **Encrypted** — DTLS/SRTP by default (WebRTC spec)
-- 🌐 **Works on mobile browsers** — Chrome/Safari/Firefox on Android/iOS
-- 📳 **Ringtone** — Web Audio API tone when incoming call arrives
-- 🔇 **Mute toggle** — during active call
-- ⏱️ **Call timer** — live duration counter
-- 🛡️ **TURN relay included** — works even on 4G/mobile data via Open Relay Project
-
----
-
-## Why Not Call Real Phone Numbers Free?
-
-Calling a real mobile number (+91 xxxxxxxx) requires a carrier to ring the physical phone.
-That carrier charges money — always. No software can bypass that.
-
-This app works like **WhatsApp / Signal** internally:
-both people use the app, call by ID. No carrier fees, completely free.
