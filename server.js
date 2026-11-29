@@ -1,18 +1,17 @@
-// server.js — NetCall Signaling Server
-// Pure Node.js, zero dependencies.
-// RFC-6455 WebSocket from scratch using built-in 'crypto' module.
-// Handles: user registration, call routing, ICE/SDP signaling relay.
+// server.js — NetCall v5 — WebSocket Audio Relay
+// No WebRTC. No TURN. Audio flows Server-relayed via WebSocket binary frames.
+// Pure Node.js — zero dependencies.
 
-const http = require('http');
-const fs   = require('fs');
-const path = require('path');
+const http   = require('http');
+const fs     = require('fs');
+const path   = require('path');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 
 // ─── State ────────────────────────────────────────────────────────────────────
-// callId (6-digit string) → { ws, callId, busy: bool }
-const users = new Map();
+const users       = new Map(); // callId → peer object
+const activeCalls = new Map(); // callId → peer object (the other side)
 
 // ─── Static File Server ───────────────────────────────────────────────────────
 const MIME = {
@@ -20,12 +19,10 @@ const MIME = {
   '.css':  'text/css; charset=utf-8',
   '.js':   'application/javascript; charset=utf-8',
   '.ico':  'image/x-icon',
-  '.png':  'image/png',
-  '.svg':  'image/svg+xml',
 };
 
 const httpServer = http.createServer((req, res) => {
-  let urlPath = new URL(req.url, `http://localhost`).pathname;
+  let urlPath = new URL(req.url, 'http://localhost').pathname;
   if (urlPath === '/') urlPath = '/index.html';
 
   const filePath = path.normalize(path.join(__dirname, 'public', urlPath));
@@ -38,8 +35,7 @@ const httpServer = http.createServer((req, res) => {
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not found');
-      return;
+      res.end('Not found'); return;
     }
     const ext = path.extname(filePath).toLowerCase();
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
@@ -47,7 +43,7 @@ const httpServer = http.createServer((req, res) => {
   });
 });
 
-// ─── WebSocket Server (RFC 6455 — no dependencies) ───────────────────────────
+// ─── WebSocket Server (RFC 6455) — text + binary frames ──────────────────────
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 function upgradeToWS(req, socket) {
@@ -65,23 +61,16 @@ function upgradeToWS(req, socket) {
 
   const peer = { socket, callId: null, busy: false, readyState: 1 };
 
+  // Send JSON text frame
   peer.send = (obj) => {
     if (peer.readyState !== 1 || socket.destroyed) return;
-    const buf = Buffer.from(JSON.stringify(obj));
-    const len = buf.length;
-    let header;
-    if (len < 126) {
-      header = Buffer.from([0x81, len]);
-    } else if (len < 65536) {
-      header = Buffer.alloc(4);
-      header[0] = 0x81; header[1] = 126;
-      header.writeUInt16BE(len, 2);
-    } else {
-      header = Buffer.alloc(10);
-      header[0] = 0x81; header[1] = 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-    }
-    try { socket.write(Buffer.concat([header, buf])); } catch (_) {}
+    sendFrame(socket, Buffer.from(JSON.stringify(obj)), 0x81); // text frame
+  };
+
+  // Send raw binary frame
+  peer.sendBinary = (buf) => {
+    if (peer.readyState !== 1 || socket.destroyed) return;
+    sendFrame(socket, buf, 0x82); // binary frame
   };
 
   let buf = Buffer.alloc(0);
@@ -91,6 +80,8 @@ function upgradeToWS(req, socket) {
 
     while (buf.length >= 2) {
       const opcode = buf[0] & 0x0f;
+
+      // Close frame
       if (opcode === 0x8) { peer.readyState = 3; socket.end(); return; }
 
       const masked   = !!(buf[1] & 0x80);
@@ -112,15 +103,50 @@ function upgradeToWS(req, socket) {
       offset += maskBytes;
 
       const payload = buf.slice(offset, offset + pLen);
-      if (masked && mask) for (let i = 0; i < pLen; i++) payload[i] ^= mask[i % 4];
+      if (masked && mask) {
+        for (let i = 0; i < pLen; i++) payload[i] ^= mask[i % 4];
+      }
 
       buf = buf.slice(offset + pLen);
-      if (opcode === 0x1) handleMessage(peer, payload.toString());
+
+      if (opcode === 0x1) {
+        // Text frame → JSON signaling
+        handleMessage(peer, payload.toString());
+      } else if (opcode === 0x2) {
+        // Binary frame → audio chunk, relay to call peer
+        relayAudioChunk(peer, payload);
+      }
     }
   });
 
-  socket.on('close', ()  => handleDisconnect(peer));
-  socket.on('error', ()  => { peer.readyState = 3; handleDisconnect(peer); });
+  socket.on('close', () => { peer.readyState = 3; handleDisconnect(peer); });
+  socket.on('error', () => { peer.readyState = 3; handleDisconnect(peer); });
+}
+
+function sendFrame(socket, payload, opcodeByte) {
+  if (socket.destroyed) return;
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([opcodeByte, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = opcodeByte; header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = opcodeByte; header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  try { socket.write(Buffer.concat([header, payload])); } catch (_) {}
+}
+
+function relayAudioChunk(peer, chunk) {
+  if (!peer.callId) return;
+  const other = activeCalls.get(peer.callId);
+  if (other && other.readyState === 1) {
+    other.sendBinary(chunk);
+  }
 }
 
 httpServer.on('upgrade', (req, socket, head) => upgradeToWS(req, socket));
@@ -132,33 +158,31 @@ function handleMessage(peer, raw) {
 
   switch (msg.type) {
 
-    // Client claims a 6-digit Call ID
     case 'register': {
       const id = String(msg.callId).trim();
       if (!id || !/^\d{6}$/.test(id)) {
-        peer.send({ type: 'error', msg: 'Invalid Call ID format. Must be 6 digits.' });
+        peer.send({ type: 'error', msg: 'Invalid Call ID.' });
         return;
       }
       if (users.has(id)) {
-        peer.send({ type: 'taken', msg: 'ID already in use. Try another.' });
+        peer.send({ type: 'taken' });
         return;
       }
       peer.callId = id;
       users.set(id, peer);
       peer.send({ type: 'registered', callId: id, online: users.size });
-      console.log(`[+] ${id} online (total: ${users.size})`);
+      console.log(`[+] ${id} online (${users.size} total)`);
       break;
     }
 
-    // Caller initiates a call to a target ID
     case 'call': {
       const target = users.get(String(msg.to));
       if (!target) {
-        peer.send({ type: 'call-error', msg: `${msg.to} is offline or doesn't exist.` });
+        peer.send({ type: 'call-error', msg: `${msg.to} is offline.` });
         return;
       }
       if (target.busy || peer.busy) {
-        peer.send({ type: 'call-error', msg: 'Line is busy.' });
+        peer.send({ type: 'call-error', msg: 'Line busy.' });
         return;
       }
       target.send({ type: 'incoming-call', from: peer.callId });
@@ -166,76 +190,75 @@ function handleMessage(peer, raw) {
       break;
     }
 
-    // Target accepts the call → trigger WebRTC handshake
-    // Server assigns initiator role: CALLER (msg.to) creates the SDP offer
     case 'accept': {
       const caller = users.get(String(msg.to));
       if (!caller) return;
       caller.busy = true;
       peer.busy   = true;
-      caller.send({ type: 'call-accepted', from: peer.callId, initiator: true });
-      peer.send({ type: 'call-accepted', from: msg.to, initiator: false });
+      // Register audio relay pair
+      activeCalls.set(peer.callId, caller);
+      activeCalls.set(caller.callId, peer);
+      caller.send({ type: 'call-accepted', from: peer.callId });
+      peer.send({ type: 'call-accepted', from: msg.to });
+      console.log(`[CALL] ${caller.callId} ↔ ${peer.callId}`);
       break;
     }
 
-    // Keep-alive ping from client (prevents Render sleep)
-    case 'ping': {
-      peer.send({ type: 'pong' });
-      break;
-    }
-
-    // Target rejects
     case 'reject': {
       const caller = users.get(String(msg.to));
-      if (!caller) return;
-      caller.send({ type: 'call-rejected', from: peer.callId });
+      if (caller) caller.send({ type: 'call-rejected', from: peer.callId });
       break;
     }
 
-    // WebRTC signal relay (SDP offer/answer, ICE candidates)
-    case 'signal': {
-      const target = users.get(String(msg.to));
-      if (target) target.send({ type: 'signal', from: peer.callId, signal: msg.signal });
-      break;
-    }
-
-    // Hang up
     case 'hangup': {
-      const other = users.get(String(msg.to));
+      const other = activeCalls.get(peer.callId);
       if (other) {
         other.busy = false;
         other.send({ type: 'hangup', from: peer.callId });
+        activeCalls.delete(other.callId);
       }
+      activeCalls.delete(peer.callId);
       peer.busy = false;
+      break;
+    }
+
+    case 'ping': {
+      peer.send({ type: 'pong' });
       break;
     }
   }
 }
 
 function handleDisconnect(peer) {
-  if (peer.callId) {
-    users.delete(peer.callId);
-    console.log(`[-] ${peer.callId} offline (total: ${users.size})`);
+  if (!peer.callId) return;
+
+  // Notify and clean up call if active
+  const other = activeCalls.get(peer.callId);
+  if (other) {
+    other.busy = false;
+    other.send({ type: 'hangup', from: peer.callId });
+    activeCalls.delete(other.callId);
   }
+  activeCalls.delete(peer.callId);
+
+  users.delete(peer.callId);
+  peer.busy = false;
+  console.log(`[-] ${peer.callId} offline (${users.size} total)`);
 }
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n>>> NetCall Server running → http://localhost:${PORT}`);
-  console.log('>>> Zero dependencies. Zero cost. Pure Node.js.\n');
+  console.log(`\n>>> NetCall v5 running → http://localhost:${PORT}`);
+  console.log('>>> WebSocket audio relay mode — no WebRTC, no TURN needed\n');
 
-  // Self-ping every 14 minutes to prevent Render free tier from sleeping
-  // Render spins down after 15 min of no HTTP traffic
-  if (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL) {
-    const selfUrl = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL;
+  // Self-ping to keep Render free tier awake
+  const selfUrl = process.env.RENDER_EXTERNAL_URL;
+  if (selfUrl) {
+    const proto = selfUrl.startsWith('https') ? require('https') : require('http');
     setInterval(() => {
-      const http_ = selfUrl.startsWith('https') ? require('https') : require('http');
-      http_.get(selfUrl, (res) => {
-        console.log(`[keep-alive] self-ping → ${res.statusCode}`);
-      }).on('error', (e) => {
-        console.log('[keep-alive] ping failed:', e.message);
-      });
-    }, 14 * 60 * 1000); // every 14 minutes
-    console.log(`>>> Keep-alive self-ping enabled → ${selfUrl}`);
+      proto.get(selfUrl, (r) => console.log(`[keep-alive] ${r.statusCode}`))
+           .on('error', (e) => console.log(`[keep-alive] fail: ${e.message}`));
+    }, 14 * 60 * 1000);
+    console.log(`>>> Keep-alive ping → ${selfUrl}`);
   }
 });
