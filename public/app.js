@@ -3,9 +3,10 @@
 // ScriptProcessorNode → Int16 PCM → WebSocket → AudioContext buffer playback.
 // Latency: ~80–150ms depending on network. No drops, no glitches.
 
-const SAMPLE_RATE  = 16000;  // 16kHz — standard voice quality (WhatsApp/Skype use this)
-const BUFFER_SIZE  = 1024;   // 64ms per chunk @ 16kHz — low latency sweet spot
-const PLAY_AHEAD   = 0.08;   // 80ms playback buffer — absorbs network jitter
+const SAMPLE_RATE  = 16000;  // 16kHz — standard voice quality
+const BUFFER_SIZE  = 1024;   // 64ms per chunk @ 16kHz
+const PLAY_AHEAD   = 0.05;   // 50ms lookahead — low latency
+const MAX_BUFFER   = 0.20;   // 200ms max queue — drop chunks beyond this to kill delay/repetition
 
 // ─── State ────────────────────────────────────────────────────────────────────
 let ws           = null;
@@ -226,8 +227,9 @@ async function startAudioCall() {
   captureCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
   const micSource = captureCtx.createMediaStreamSource(localStream);
 
-  // ScriptProcessorNode: fires every BUFFER_SIZE samples
-  processor = captureCtx.createScriptProcessor(BUFFER_SIZE, 1, 1);
+  // ScriptProcessorNode: fires every BUFFER_SIZE samples (2048 = 128ms @ 16kHz)
+  // Slightly larger than before — reduces main-thread pressure on slow phones
+  processor = captureCtx.createScriptProcessor(2048, 1, 1);
 
   processor.onaudioprocess = (e) => {
     if (isMuted) return;
@@ -265,8 +267,21 @@ function playPCMChunk(arrayBuffer) {
   if (!playCtx) return;
 
   // Resume context if suspended by browser autoplay policy
-  if (playCtx.state === 'suspended') {
-    playCtx.resume();
+  if (playCtx.state === 'suspended') playCtx.resume();
+
+  const now = playCtx.currentTime;
+
+  // ── Jitter buffer overflow guard ──────────────────────────────────────────
+  // If scheduled queue is more than MAX_BUFFER ahead of now → buffer overflowing.
+  // DROP this chunk instead of stacking it. This kills delay AND repetition.
+  if (nextPlayAt > now + MAX_BUFFER) {
+    return;
+  }
+
+  // ── Fallen behind guard ───────────────────────────────────────────────────
+  // If schedule is in the past or barely ahead → reset to stay near real-time
+  if (nextPlayAt < now + 0.01) {
+    nextPlayAt = now + PLAY_AHEAD;
   }
 
   // Int16 → Float32
@@ -276,22 +291,13 @@ function playPCMChunk(arrayBuffer) {
     f32[i] = i16[i] / 32768;
   }
 
-  // Create audio buffer
+  // Create audio buffer and schedule seamlessly after the last chunk
   const buffer = playCtx.createBuffer(1, f32.length, SAMPLE_RATE);
   buffer.copyToChannel(f32, 0);
 
   const source = playCtx.createBufferSource();
   source.buffer = buffer;
   source.connect(playCtx.destination);
-
-  const now = playCtx.currentTime;
-
-  // If we've fallen too far behind (network stall), reset schedule
-  if (nextPlayAt < now - 0.1) {
-    nextPlayAt = now + PLAY_AHEAD;
-  }
-
-  // Schedule this chunk to play immediately after the last one
   source.start(nextPlayAt);
   nextPlayAt += buffer.duration;  // advance by exact chunk duration
 }
