@@ -3,7 +3,7 @@
 > **100% Free. Zero SIM. Zero Cost. Self-hosted.**
 > Call anyone who has the app open — using a 6-digit Call ID, like a phone number, but over the internet.
 
-[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?template=https://github.com/YOUR_USERNAME/netcall)
+[![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?template=https://github.com/blackak1212/netcall)
 
 ---
 
